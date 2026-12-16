@@ -32,7 +32,15 @@ android {
         }
     }
     buildFeatures { buildConfig = true }
-    testOptions { unitTests.isIncludeAndroidResources = true }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            // Robolectric fetches its Android runtime jar itself; the Google-hosted Maven Central
+            // mirror is less prone to rate limiting on shared CI runners than repo1.maven.org.
+            it.systemProperty("robolectric.dependency.repo.id", "google-maven-central")
+            it.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
