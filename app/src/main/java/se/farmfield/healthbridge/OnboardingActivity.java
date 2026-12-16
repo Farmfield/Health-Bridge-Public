@@ -120,7 +120,14 @@ public final class OnboardingActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
-        if (request == HEALTH) refresh();
+        if (request == HEALTH) {
+            // If the health file was already chosen, start syncing as soon as access is granted.
+            if (settings.enabled() && HealthExportReader.missing(this).isEmpty()) {
+                HealthExportWorker.schedule(this);
+                HealthExportWorker.now(this);
+            }
+            refresh();
+        }
     }
 
     private void createFile() {
