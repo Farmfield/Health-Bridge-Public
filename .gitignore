@@ -1,0 +1,20 @@
+.gradle/
+**/build/
+local.properties
+pairing.local.json
+*.log
+*.bak
+*.jks
+*.keystore
+keystore.properties
+
+.kotlin/
+.idea/
+*.iml
+
+# Local setup progress and validation output
+cloud-setup-progress.txt
+export-validation.json
+
+# Local APK staging
+/dist/

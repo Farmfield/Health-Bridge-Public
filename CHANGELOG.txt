@@ -1,0 +1,64 @@
+Health Bridge Public 1.0.0 - first public edition
+
+First open-source release, forked from the private Health Bridge 0.4.57 codebase
+as a self-contained app with local spreadsheet export and no cloud account.
+
+Identity
+- New application id se.farmfield.healthbridge.public and label "Health Bridge
+  Public" so the public app can coexist with the private build. Same launcher
+  icon, namespace and class names. Version 1.0.0 (versionCode 1).
+
+Local spreadsheet export instead of Google Drive/Sheets
+- Removed the Google Drive/Sheets export, Google OAuth authorization, the
+  play-services-auth dependency and all Google Cloud setup requirements.
+- The health export is now one local .xlsx file chosen with the Android Storage
+  Access Framework (ACTION_CREATE_DOCUMENT default "Health Bridge.xlsx" or an
+  existing file). Access is persisted across restarts.
+- Added a pure-Java XLSX writer (ZIP + OOXML, no extra dependencies) producing
+  Daily, Weekly, Measurements, Workouts and a Read Me sheet documenting every
+  column with ExportTables.note. Headers match the existing export schema,
+  header rows are bold and frozen, numbers are real numeric cells, strings are
+  XML-escaped inline strings and missing values stay blank.
+- HealthExportWorker now rebuilds the whole workbook from local database state
+  on each sync and writes it through the chosen document URI. No network
+  constraint is required for the periodic worker; Zepp Cloud degrades
+  gracefully offline. All 0.4.57 export semantics are kept: Health Connect
+  changelog cursor and resumable scan, daily/weekly/measurement/workout tables,
+  longest nightly sleep session per wake date with Zepp preference, cloud sleep
+  fallback and preservation across rescans, hidden helper keys excluded,
+  timezone and last_synced_at handling, no Health Connect acknowledgement until
+  the file write succeeds.
+- Missing, deleted or revoked files are reported in the UI without crashing
+  and without touching the local database. The complete workbook is built in
+  memory before the document stream is opened.
+- Export page and Health Export tab now describe the local file: file status,
+  last synced time, Update health file, create/replace, choose existing, open
+  health file when a viewer is available, hourly pause/resume, setup guide,
+  Health Connect permissions and Zepp Cloud cards. Google account UI removed.
+
+First-start setup guide
+- Added OnboardingActivity on first launch (remembered in "onboarding" prefs),
+  re-openable from Settings and Health Export.
+- Steps: welcome and privacy note; Health Connect export access with live
+  permission status and the platform Health Connect permissions screen; create
+  or choose the local health file; optional Zepp Cloud connection with busy
+  state, validation and error messages plus a skip option; finish now or later.
+- Rotation keeps entered Zepp email/country and the selected file. Network
+  work stays off the UI thread.
+
+Watch relay pairing
+- The private pairing token is no longer compiled into the APK. A random
+  64-character lowercase hex token is generated per install with SecureRandom,
+  stored on the phone and displayed in Settings -> Watch pairing with copy and
+  regenerate actions. Regenerating restarts the relay.
+- pairing.local.example.json now only carries the relay port (52841).
+
+Open source readiness
+- Added MIT LICENSE, public README, rewritten docs/health-export.md, GitHub
+  Actions CI (tests + debug build + APK verification) and release workflow for
+  v* tags that attaches the verified universal APK to the GitHub Release.
+- Removed private setup notes, spreadsheet/folder identifiers, local paths and
+  the private Google Sheets setup document. Updated tools/verify-apk.ps1 for
+  the public application id, version, universal pure-Java check and signature.
+- Added unit tests for the XLSX writer, local workbook generation, SAF file
+  state, pairing tokens, the setup guide and the reworked Export page.

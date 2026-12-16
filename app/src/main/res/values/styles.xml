@@ -1,0 +1,9 @@
+<resources>
+    <style name="HealthDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#E85B25</item>
+        <item name="android:windowBackground">@drawable/dialog_background</item>
+        <item name="android:textColorPrimary">#F4F5F7</item>
+        <item name="android:textColorSecondary">#A5A8AE</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
