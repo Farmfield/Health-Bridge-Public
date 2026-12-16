@@ -22,7 +22,16 @@ final class ExportDatabase extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE row_index (tab TEXT,key TEXT,row_number INTEGER,PRIMARY KEY(tab,key))");
         db.execSQL("CREATE TABLE uploaded_rows (tab TEXT,row_number INTEGER,fingerprint TEXT,PRIMARY KEY(tab,row_number))");
     }
-    @Override public void onUpgrade(SQLiteDatabase db,int before,int after) { throw new IllegalStateException("Unsupported export database version"); }
+    @Override public void onUpgrade(SQLiteDatabase db,int before,int after) {
+        if(before>after)throw new IllegalStateException("Unsupported export database version");
+        // Sequential, transactional migrations belong here whenever VERSION is raised; never drop data.
+        throw new IllegalStateException("Unsupported export database version");
+    }
+    @Override public void onOpen(SQLiteDatabase db) {
+        super.onOpen(db);
+        // Backward-compatible index for summary and type queries; safe on existing databases.
+        db.execSQL("CREATE INDEX IF NOT EXISTS records_type_start ON records(type,start_ms)");
+    }
     String getMeta(String key,String fallback) {
         try(Cursor c=getReadableDatabase().rawQuery("SELECT value FROM meta WHERE key=?",new String[]{key})){return c.moveToFirst()?c.getString(0):fallback;}
     }
@@ -78,13 +87,27 @@ final class ExportDatabase extends SQLiteOpenHelper {
             db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
-    /** Zepp Cloud nights replace the previous fetch; only nights still returned are kept. */
-    void stageCloud(List<ExportRecord> records,Set<String> keep) throws JSONException {
+    /**
+     * Reconciles Zepp Cloud nights with the durable mirror without deleting history:
+     * nights older than the requested window are kept, and nights inside the window
+     * that were omitted from a partial response stay until Health Connect delivers
+     * the same Zepp session or the user explicitly disconnects Zepp Cloud.
+     */
+    void stageCloud(List<ExportRecord> records,Set<String> keep,Set<String> seen,LocalDate from,LocalDate to) throws JSONException {
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
             Set<String> workoutDates=new HashSet<>();
             var stale=new ArrayList<String>();
-            try(Cursor c=db.rawQuery("SELECT id FROM records WHERE id LIKE 'zepp-cloud:%'",null)){
-                while(c.moveToNext())if(!keep.contains(c.getString(0)))stale.add(c.getString(0));
+            try(Cursor c=db.rawQuery("SELECT id,json FROM records WHERE id LIKE 'zepp-cloud:%'",null)){
+                while(c.moveToNext()){
+                    String id=c.getString(0);
+                    if(keep.contains(id))continue;
+                    if(seen.contains(id)){stale.add(id);continue;}
+                    LocalDate wake=cloudDate(id);
+                    if(wake==null||wake.isBefore(from)||wake.isAfter(to))continue;
+                    // Inside the window but not returned: only retire it once Health Connect holds the same Zepp session.
+                    try{var existing=ExportRecord.parse(c.getString(1));if(hasSleepSession(existing.start,existing.end))stale.add(id);}
+                    catch(JSONException ignored){}
+                }
             }
             for(String id:stale)remove(db,id,workoutDates);
             for(var record:records){
@@ -96,10 +119,24 @@ final class ExportDatabase extends SQLiteOpenHelper {
             db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
+    private static LocalDate cloudDate(String id){
+        try{return LocalDate.parse(id.substring(ZeppSleep.ID_PREFIX.length()));}catch(Exception ignored){return null;}
+    }
+    /** Explicit user disconnect: remove every cloud-derived sleep night. */
+    void clearCloud() {
+        SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
+            var stale=new ArrayList<String>();
+            try(Cursor c=db.rawQuery("SELECT id FROM records WHERE id LIKE 'zepp-cloud:%'",null)){while(c.moveToNext())stale.add(c.getString(0));}
+            Set<String> workoutDates=new HashSet<>();
+            for(String id:stale)remove(db,id,workoutDates);
+            invalidateWorkouts(db,workoutDates);
+            db.setTransactionSuccessful();
+        }finally{db.endTransaction();}
+    }
     /** True when Health Connect already holds the same Zepp session, so the cloud copy is redundant. */
     boolean hasSleepSession(Instant start,Instant end) throws JSONException {
         long low=start.toEpochMilli()-120000,high=start.toEpochMilli()+120000;
-        try(Cursor c=getReadableDatabase().rawQuery("SELECT json FROM records WHERE type='sleep' AND id NOT LIKE 'zepp-cloud:%' AND start_ms BETWEEN ? AND ?",new String[]{String.valueOf(low),String.valueOf(high)})){
+        try(Cursor c=getReadableDatabase().rawQuery("SELECT json FROM records WHERE type='sleep' AND source=? AND id NOT LIKE 'zepp-cloud:%' AND start_ms BETWEEN ? AND ?",new String[]{ZeppSleep.SOURCE,String.valueOf(low),String.valueOf(high)})){
             while(c.moveToNext()){var record=ExportRecord.parse(c.getString(0));if(Math.abs(record.end.toEpochMilli()-end.toEpochMilli())<=120000)return true;}
         }
         return false;

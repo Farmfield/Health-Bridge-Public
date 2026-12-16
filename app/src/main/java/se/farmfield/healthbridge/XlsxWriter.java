@@ -2,6 +2,7 @@ package se.farmfield.healthbridge;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
@@ -13,6 +14,9 @@ import java.util.zip.ZipOutputStream;
  * Strings are stored inline, numbers are real numeric cells, blanks are
  * omitted (empty cells), header rows are bold and frozen, and every sheet
  * carries an explicit dimension and column widths.
+ *
+ * Rows can be streamed straight into the ZIP entry, so workbook generation
+ * stays bounded even with years of dense measurements.
  */
 final class XlsxWriter {
     static final String MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -21,13 +25,39 @@ final class XlsxWriter {
 
     record Sheet(String name, List<String> headers, List<List<Object>> rows) {}
 
+    interface RowWriter { void write(List<?> cells) throws Exception; }
+    interface RowProducer { void produce(RowWriter writer) throws Exception; }
+
+    /** A worksheet whose rows are produced on demand while its ZIP entry is written. */
+    record StreamSheet(String name, List<String> headers, int rowCount, RowProducer producer) {}
+
     private XlsxWriter() {}
 
+    /** In-memory convenience writer used by tests and small workbooks. */
     static byte[] workbook(List<Sheet> sheets, Instant created) throws IOException {
         if (sheets == null || sheets.isEmpty()) throw new IllegalArgumentException("At least one sheet is required");
-        String timestamp = created == null ? Instant.EPOCH.toString() : created.toString();
         var buffer = new ByteArrayOutputStream();
-        try (var zip = new ZipOutputStream(buffer, StandardCharsets.UTF_8)) {
+        var streaming = new java.util.ArrayList<StreamSheet>();
+        for (var sheet : sheets) {
+            streaming.add(new StreamSheet(sheet.name(), sheet.headers(), sheet.rows().size(), writer -> {
+                for (var row : sheet.rows()) writer.write(row);
+            }));
+        }
+        try {
+            write(buffer, streaming, created);
+        } catch (IOException error) {
+            throw error;
+        } catch (Exception error) {
+            throw new IOException(error);
+        }
+        return buffer.toByteArray();
+    }
+
+    /** Streams a complete workbook into the target stream; closes the stream when finished. */
+    static void write(OutputStream target, List<StreamSheet> sheets, Instant created) throws Exception {
+        if (sheets == null || sheets.isEmpty()) throw new IllegalArgumentException("At least one sheet is required");
+        String timestamp = created == null ? Instant.EPOCH.toString() : created.toString();
+        try (var zip = new ZipOutputStream(target, StandardCharsets.UTF_8)) {
             put(zip, "[Content_Types].xml", contentTypes(sheets.size()));
             put(zip, "_rels/.rels", rootRelationships());
             put(zip, "docProps/core.xml", coreProperties(timestamp));
@@ -35,9 +65,14 @@ final class XlsxWriter {
             put(zip, "xl/workbook.xml", workbook(sheets));
             put(zip, "xl/_rels/workbook.xml.rels", workbookRelationships(sheets.size()));
             put(zip, "xl/styles.xml", styles());
-            for (int i = 0; i < sheets.size(); i++) put(zip, "xl/worksheets/sheet" + (i + 1) + ".xml", worksheet(sheets.get(i)));
+            for (int i = 0; i < sheets.size(); i++) {
+                var entry = new ZipEntry("xl/worksheets/sheet" + (i + 1) + ".xml");
+                entry.setTime(ZIP_TIME);
+                zip.putNextEntry(entry);
+                writeWorksheet(zip, sheets.get(i));
+                zip.closeEntry();
+            }
         }
-        return buffer.toByteArray();
     }
 
     private static void put(ZipOutputStream zip, String name, String xml) throws IOException {
@@ -46,6 +81,10 @@ final class XlsxWriter {
         zip.putNextEntry(entry);
         zip.write(xml.getBytes(StandardCharsets.UTF_8));
         zip.closeEntry();
+    }
+
+    private static void emit(OutputStream out, String text) throws IOException {
+        out.write(text.getBytes(StandardCharsets.UTF_8));
     }
 
     private static String contentTypes(int sheetCount) {
@@ -92,7 +131,7 @@ final class XlsxWriter {
                 + "<Application>Health Bridge Public</Application></Properties>";
     }
 
-    private static String workbook(List<Sheet> sheets) {
+    private static String workbook(List<StreamSheet> sheets) {
         var xml = new StringBuilder();
         xml.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
         xml.append("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>");
@@ -132,55 +171,52 @@ final class XlsxWriter {
                 + "</styleSheet>";
     }
 
-    private static String worksheet(Sheet sheet) {
+    private static void writeWorksheet(ZipOutputStream zip, StreamSheet sheet) throws Exception {
         int columns = Math.max(1, sheet.headers().size());
-        for (var row : sheet.rows()) columns = Math.max(columns, row.size());
-        int lastRow = 1 + sheet.rows().size();
-        var xml = new StringBuilder(8192);
-        xml.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-        xml.append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
-        xml.append("<dimension ref=\"A1:").append(columnName(columns)).append(lastRow).append("\"/>");
-        xml.append("<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\" activeCell=\"A2\" sqref=\"A2\"/></sheetView></sheetViews>");
-        xml.append("<sheetFormatPr defaultRowHeight=\"15\"/>");
+        int lastRow = 1 + sheet.rowCount();
+        emit(zip, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+        emit(zip, "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
+        emit(zip, "<dimension ref=\"A1:" + columnName(columns) + lastRow + "\"/>");
+        emit(zip, "<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\" activeCell=\"A2\" sqref=\"A2\"/></sheetView></sheetViews>");
+        emit(zip, "<sheetFormatPr defaultRowHeight=\"15\"/>");
         if ("Read Me".equals(sheet.name())) {
-            xml.append("<cols><col min=\"1\" max=\"1\" width=\"14\" customWidth=\"1\"/><col min=\"2\" max=\"2\" width=\"26\" customWidth=\"1\"/><col min=\"3\" max=\"3\" width=\"100\" customWidth=\"1\"/></cols>");
+            emit(zip, "<cols><col min=\"1\" max=\"1\" width=\"14\" customWidth=\"1\"/><col min=\"2\" max=\"2\" width=\"26\" customWidth=\"1\"/><col min=\"3\" max=\"3\" width=\"100\" customWidth=\"1\"/></cols>");
         } else {
-            xml.append("<cols><col min=\"1\" max=\"").append(columns).append("\" width=\"18\" customWidth=\"1\"/></cols>");
+            emit(zip, "<cols><col min=\"1\" max=\"" + columns + "\" width=\"18\" customWidth=\"1\"/></cols>");
         }
-        xml.append("<sheetData>");
-        row(xml, 1, sheet.headers(), true);
-        for (int i = 0; i < sheet.rows().size(); i++) row(xml, i + 2, sheet.rows().get(i), false);
-        xml.append("</sheetData></worksheet>");
-        return xml.toString();
+        emit(zip, "<sheetData>");
+        row(zip, 1, sheet.headers(), true);
+        final int[] nextRow = {2};
+        sheet.producer().produce(cells -> row(zip, nextRow[0]++, cells, false));
+        emit(zip, "</sheetData></worksheet>");
     }
 
-    private static void row(StringBuilder xml, int rowNumber, List<?> cells, boolean header) {
-        xml.append("<row r=\"").append(rowNumber).append("\">");
+    private static void row(ZipOutputStream zip, int rowNumber, List<?> cells, boolean header) throws IOException {
+        emit(zip, "<row r=\"" + rowNumber + "\">");
         for (int c = 0; c < cells.size(); c++) {
             Object value = cells.get(c);
             if (value == null) continue;
             String ref = columnName(c + 1) + rowNumber;
             if (header) {
                 String text = value.toString();
-                xml.append("<c r=\"").append(ref).append("\" s=\"1\"");
                 if (text.isEmpty()) {
-                    xml.append("/>");
+                    emit(zip, "<c r=\"" + ref + "\" s=\"1\"/>");
                 } else {
-                    xml.append(" t=\"inlineStr\"><is><t xml:space=\"preserve\">").append(escape(text)).append("</t></is></c>");
+                    emit(zip, "<c r=\"" + ref + "\" s=\"1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">" + escape(text) + "</t></is></c>");
                 }
             } else if (value instanceof Number number) {
                 double d = number.doubleValue();
                 if (!Double.isFinite(d)) continue;
-                xml.append("<c r=\"").append(ref).append("\"><v>").append(number(d)).append("</v></c>");
+                emit(zip, "<c r=\"" + ref + "\"><v>" + number(d) + "</v></c>");
             } else if (value instanceof Boolean flag) {
-                xml.append("<c r=\"").append(ref).append("\" t=\"b\"><v>").append(flag ? "1" : "0").append("</v></c>");
+                emit(zip, "<c r=\"" + ref + "\" t=\"b\"><v>" + (flag ? "1" : "0") + "</v></c>");
             } else {
                 String text = value.toString();
                 if (text.isEmpty()) continue;
-                xml.append("<c r=\"").append(ref).append("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">").append(escape(text)).append("</t></is></c>");
+                emit(zip, "<c r=\"" + ref + "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">" + escape(text) + "</t></is></c>");
             }
         }
-        xml.append("</row>");
+        emit(zip, "</row>");
     }
 
     static String columnName(int column) {

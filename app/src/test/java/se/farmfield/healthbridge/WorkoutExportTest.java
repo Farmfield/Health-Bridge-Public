@@ -31,6 +31,23 @@ public class WorkoutExportTest {
         assertEquals(10d,before.get("workout_elapsed_min"));assertEquals(10d,after.get("workout_elapsed_min"));
         assertEquals(1,before.get("workout_count"));assertEquals(0,after.get("workout_count"));assertFalse(before.containsKey("kcal_out"));
     }
+    @Test public void preIndexedWorkoutsProduceTheSameTotalsAsTheListOverload(){
+        var night=new ExportRecord("night","exercise","zepp",Instant.parse("2026-12-04T22:50:00Z"),Instant.parse("2026-12-04T23:10:00Z"));
+        var nightRow=WorkoutExport.build(night,zone,end,List.of(),List.of(),Map.of());
+        var day=new ExportRecord("day","exercise","zepp",Instant.parse("2026-12-04T09:00:00Z"),Instant.parse("2026-12-04T09:30:00Z"));
+        var dayRow=WorkoutExport.build(day,zone,end,List.of(new WorkoutExport.Span(day.start,day.end,3.5)),List.of(new WorkoutExport.Span(day.start,day.end,210)),Map.of());
+        var rows=List.of(nightRow,dayRow);
+        var index=WorkoutExport.index(rows,zone);
+        for(LocalDate d:List.of(LocalDate.of(2026,12,4),LocalDate.of(2026,12,5),LocalDate.of(2026,12,6))){
+            var expected=new HashMap<String,Object>();var actual=new HashMap<String,Object>();
+            WorkoutExport.daily(expected,d,rows,zone);WorkoutExport.daily(actual,d,index);
+            assertEquals(expected,actual);
+        }
+        var before=new HashMap<String,Object>();
+        WorkoutExport.daily(before,LocalDate.of(2026,12,4),index);
+        assertEquals(2,before.get("workout_count"));assertEquals(40d,before.get("workout_elapsed_min"));
+        assertEquals(3.5d,before.get("workout_distance_km"));assertEquals(210d,before.get("workout_active_kcal"));
+    }
     @Test public void weeklyTrendWeightsMeasuredDaysEquallyAndDoesNotInventAChangeFromOneDay(){
         var one=Map.<String,Object>of("date","2026-11-30","weight_kg",80d,"weigh_in_count",10d,"_weight_sum",800d);
         var two=Map.<String,Object>of("date","2026-12-02","weight_kg",78d,"weigh_in_count",1d,"_weight_sum",78d);

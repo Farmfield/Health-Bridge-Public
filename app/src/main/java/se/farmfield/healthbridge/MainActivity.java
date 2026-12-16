@@ -264,7 +264,11 @@ public final class MainActivity extends Activity {
 
     private void copyPairingToken() {
         var clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Health Bridge pairing token", Pairing.token(this)));
+        android.content.ClipData clip = android.content.ClipData.newPlainText("Health Bridge pairing token", Pairing.token(this));
+        android.os.PersistableBundle extras = new android.os.PersistableBundle();
+        extras.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true);
+        clip.getDescription().setExtras(extras);
+        clipboard.setPrimaryClip(clip);
         Toast.makeText(this, "Pairing token copied", Toast.LENGTH_SHORT).show();
     }
 
@@ -273,7 +277,10 @@ public final class MainActivity extends Activity {
                 .setTitle("Generate a new pairing token?")
                 .setMessage("The watch app must be updated with the new token before it can send meals again.")
                 .setPositiveButton("Generate", (d, which) -> {
-                    Pairing.rotate(this);
+                    if (!Pairing.rotate(this)) {
+                        Toast.makeText(this, "Could not save a new pairing token. Check device storage and try again.", Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     if (pairingTokenText != null) pairingTokenText.setText(Pairing.token(this));
                     stopService(new Intent(this, MealService.class));
                     BridgeStartup.start(this);

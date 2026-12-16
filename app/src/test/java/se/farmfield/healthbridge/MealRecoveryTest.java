@@ -65,6 +65,17 @@ public class MealRecoveryTest {
         store=new HealthStore(app,Shadow.newInstanceOf(HealthConnectManager.class));
     }
 
+    @Test public void oldCompletedJournalEntriesArePrunedWhilePendingOnesSurvive() throws Exception {
+        long oldTime=System.currentTimeMillis()-40L*24*3600*1000;
+        var old=new org.json.JSONObject().put("id","old").put("kcal",100).put("fingerprint","x").put("time",oldTime).put("state","saved");
+        var pending=new org.json.JSONObject().put("id","pending-old").put("kcal",100).put("fingerprint","y").put("time",oldTime).put("state","pending");
+        app.getSharedPreferences("meals",0).edit().putString("old",old.toString()).putString("pending-old",pending.toString()).putString("latest","old").commit();
+        assertEquals("saved",store.meal(meal,true).getString("status"));
+        var prefs=app.getSharedPreferences("meals",0);
+        assertFalse("Old completed intents are retired",prefs.contains("old"));
+        assertTrue("Pending intents are never pruned",prefs.contains("pending-old"));
+        assertTrue("The new operation is kept",prefs.contains(meal.id));
+    }
     @Test public void checkResumesAnInterruptedInsertWithItsOriginalIdAndTime() throws Exception {
         assertEquals("missing",store.meal(meal,false).getString("status"));
         assertEquals(0,Manager.inserts);

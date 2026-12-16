@@ -7,6 +7,8 @@ pairing.local.json
 *.jks
 *.keystore
 keystore.properties
+# Local backup of the public release signing keystore and credentials (never committed)
+release-signing/
 
 .kotlin/
 .idea/

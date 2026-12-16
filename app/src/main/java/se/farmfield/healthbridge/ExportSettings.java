@@ -3,8 +3,12 @@ package se.farmfield.healthbridge;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-/** Local export file, hourly sync state and Zepp Cloud connection status. */
+/** Local export file, sync state, destination identity and Zepp Cloud status. */
 final class ExportSettings {
+    /** Explicit synchronization state; user-facing wording stays separate in status(). */
+    enum State { IDLE, QUEUED, READING, PREPARING, WRITING, SUCCESS, PAUSED, PERMISSION_REQUIRED, FILE_UNAVAILABLE, RETRY_PENDING, FAILED }
+
+    private static final String STATE_KEY = "export_state";
     final SharedPreferences prefs;
 
     ExportSettings(Context context) {
@@ -28,12 +32,46 @@ final class ExportSettings {
         return name.isEmpty() ? ExportFile.DEFAULT_NAME : name;
     }
 
+    /** Incremented whenever the destination file is chosen or cleared. */
+    long localRevision() {
+        return prefs.getLong("local_revision", 0L);
+    }
+
+    boolean sameDestination(String uri, long revision) {
+        return localRevision() == revision && localUri().equals(uri);
+    }
+
+    /** Choosing a new file starts a new destination history: no inherited last-success timestamp. */
     void setLocalFile(String uri, String name) {
-        prefs.edit().putString("local_uri", uri).putString("local_name", name).putBoolean("enabled", true).apply();
+        synchronized (prefs) {
+            long revision = localRevision() + 1;
+            prefs.edit()
+                    .putString("local_uri", uri)
+                    .putString("local_name", name)
+                    .putLong("local_revision", revision)
+                    .putBoolean("enabled", true)
+                    .remove("last_success")
+                    .putString(STATE_KEY, State.QUEUED.name())
+                    .putString("status", "Health file selected. Initial sync is queued.")
+                    .apply();
+        }
     }
 
     void clearLocalFile() {
-        prefs.edit().remove("local_uri").remove("local_name").putBoolean("enabled", false).apply();
+        synchronized (prefs) {
+            long revision = localRevision() + 1;
+            prefs.edit()
+                    .remove("local_uri").remove("local_name").remove("last_success")
+                    .putLong("local_revision", revision)
+                    .putBoolean("enabled", false)
+                    .putString(STATE_KEY, State.IDLE.name())
+                    .putString("status", "No health file chosen yet.")
+                    .apply();
+        }
+    }
+
+    void update(State state, String status) {
+        prefs.edit().putString(STATE_KEY, state.name()).putString("status", status).apply();
     }
 
     void status(String text) {
@@ -44,8 +82,54 @@ final class ExportSettings {
         return prefs.getString("status", "No health file chosen yet.");
     }
 
+    State state() {
+        String stored = prefs.getString(STATE_KEY, "");
+        if (stored.isEmpty()) {
+            // Upgrade continuity from preferences written before explicit states existed.
+            return status().startsWith("Up to date") ? State.SUCCESS : State.IDLE;
+        }
+        try { return State.valueOf(stored); }
+        catch (IllegalArgumentException unknown) { return State.IDLE; }
+    }
+
+    void state(State state) {
+        prefs.edit().putString(STATE_KEY, state.name()).apply();
+    }
+
+    /** Last successful write for the currently selected destination file. */
     String lastSuccess() {
         return prefs.getString("last_success", "");
+    }
+
+    void success(String completedAt) {
+        prefs.edit().putString("last_success", completedAt)
+                .putString(STATE_KEY, State.SUCCESS.name())
+                .putString("status", "Up to date. Hourly export is enabled.")
+                .apply();
+    }
+
+    void pause() {
+        prefs.edit().putBoolean("enabled", false)
+                .putString(STATE_KEY, State.PAUSED.name())
+                .putString("status", "Hourly export paused. Update health file or Resume hourly sync to continue.")
+                .apply();
+    }
+
+    /** Requests made while a sync is running set this flag so the active worker runs once more. */
+    boolean resyncPending() {
+        synchronized (prefs) { return prefs.getBoolean("resync_pending", false); }
+    }
+
+    void setResyncPending(boolean pending) {
+        synchronized (prefs) { prefs.edit().putBoolean("resync_pending", pending).apply(); }
+    }
+
+    boolean takeResyncPending() {
+        synchronized (prefs) {
+            boolean pending = prefs.getBoolean("resync_pending", false);
+            if (pending) prefs.edit().putBoolean("resync_pending", false).apply();
+            return pending;
+        }
     }
 
     String zeppEmail() {

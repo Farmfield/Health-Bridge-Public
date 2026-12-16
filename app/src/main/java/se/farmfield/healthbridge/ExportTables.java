@@ -61,7 +61,9 @@ final class ExportTables {
         if(column.startsWith("fiber_g"))return "Dietary fibre in grams. Known values only, not inferred zero. Food Log generic recipes can be estimates. Compare nutrient record counts against nutrition_records_count; partial coverage is not a full-day total.";
         if(NUTRIENTS.stream().anyMatch(column::startsWith)||column.equals("nutrition_records_count"))return "Known nutrition-record subtotal or coverage count. Missing nutrients stay blank; a measured zero stays zero. Daily nutrient_records_count smaller than nutrition_records_count means partial coverage. Weekly days count only days with a known subtotal. Do not treat unlogged intake as zero.";
         if(column.equals("date")||column.equals("local_date"))return "Calendar date in the fixed export timezone. Sleep belongs to the date the session ends (wake date). Missing measurements are blank, not zero.";
-        if(column.equals("sleep_min"))return "Elapsed asleep minutes from reported sleep stages; blank if stages are unavailable. Daily sleep uses the longest Zepp session of the wake date, with Zepp Cloud as fallback when Health Connect has not delivered it yet. Other sessions remain in Measurements.";
+        if(column.equals("sleep_min"))return "Elapsed asleep minutes from reported sleep stages; blank if stages are unavailable. Daily sleep uses the main nightly session of the wake date: the longest session (by session duration, so an unstaged overnight session beats a staged nap), preferring Zepp when present, with Zepp Cloud as fallback when Health Connect has not delivered it yet. Other sessions remain in Measurements.";
+        if(column.equals("rem_min"))return "REM minutes. Health Connect staged sleep sums REM stage durations; for inferred Zepp Cloud nights REM is calculated as asleep minutes minus deep and light minutes, so treat those values as estimates. Blank means no data.";
+        if(column.equals("record_id")&&tab.equals("Measurements"))return "Stable record identifier. Health Connect records keep their Health Connect id; Zepp Cloud sleep fallback rows use the prefix zepp-cloud:<wake date> and the same source package id as Zepp's Health Connect data, so provenance is identified by this id.";
         if(column.equals("sleep_session_min"))return "Elapsed start-to-end session duration of the longest nightly session; this can include awake time and is not substituted for asleep duration.";
         if(column.equals("kcal_out"))return "Health Connect total calories burned, including basal energy, using Health Connect aggregation and source priorities. No source/default-only result is exported.";
         if(column.equals("active_kcal"))return "Active calories from Health Connect. Already included in total calories burned; do not add again.";
@@ -104,10 +106,17 @@ final class ExportTables {
     static Map<String,Object> daily(LocalDate date,List<Part> parts,Map<String,Double> activity,ZoneId zone,Instant now) {
         var sums=new HashMap<String,Double>();var sources=new TreeSet<String>();long latestWeight=Long.MIN_VALUE;Double weight=null;
         var weighIns=new ArrayList<WeighIn>();var composition=new HashMap<String,List<Reading>>();
-        String sleepSource=parts.stream().filter(p->p.type().equals("sleep")).max(Comparator.<Part>comparingInt(p->p.source().equals("com.huami.watch.hmwatchmanager")?1:0).thenComparingLong(Part::time).thenComparing(Part::source)).map(Part::source).orElse("");
-        // One nightly session per wake date. A short fragment must never be added to the main night.
-        Part sleepPart=parts.stream().filter(p->p.type().equals("sleep")&&p.source().equals(sleepSource))
-                .max(Comparator.comparingDouble((Part p)->p.values().getOrDefault("sleep_min",0d)).thenComparingLong(Part::time)).orElse(null);
+        // One nightly session per wake date. Prefer Zepp's part when present; otherwise compare all
+        // sources. Session duration (including unstaged sessions) identifies the main night, so a
+        // staged nap can never outrank an unstaged overnight session. A fragment is never added.
+        boolean zeppSleep=parts.stream().anyMatch(p->p.type().equals("sleep")&&p.source().equals(ZeppSleep.SOURCE));
+        Comparator<Part> mainNight=Comparator
+                .comparingDouble((Part p)->p.values().getOrDefault("sleep_session_min",p.values().getOrDefault("sleep_min",0d)))
+                .thenComparingDouble(p->p.values().getOrDefault("sleep_min",0d))
+                .thenComparingLong(Part::time)
+                .thenComparing(Part::source);
+        Part sleepPart=parts.stream().filter(p->p.type().equals("sleep")&&(!zeppSleep||p.source().equals(ZeppSleep.SOURCE)))
+                .max(mainNight).orElse(null);
         for(Part part:parts){sources.add(part.source());if(part.type().equals("sleep")&&part!=sleepPart)continue;for(var entry:part.values().entrySet()){
             String key=entry.getKey();double value=entry.getValue();
             if(key.equals("hr_min"))sums.merge(key,value,Math::min);else if(key.equals("hr_max"))sums.merge(key,value,Math::max);else sums.merge(key,value,Double::sum);

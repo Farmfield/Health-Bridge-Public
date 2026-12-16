@@ -1,3 +1,65 @@
+Health Bridge Public 1.0.1 - data safety, release signing and sync hardening
+
+Security and data safety
+- Choosing an existing file now requires an explicit confirmation dialog naming the
+  real file, explaining that every sheet and content will be replaced, detecting a
+  previous Health Bridge workbook, and offering "Create new file" as the safe path.
+- Removed the destructive write probe from file-access validation. Accepting a file
+  only inspects permissions and requires persisted read and write access; the
+  document is never opened for writing until a complete workbook is ready.
+- Create/open file pickers now request local-only storage (EXTRA_LOCAL_ONLY), and
+  the privacy wording explains that folders synced by another app are outside the
+  app's control.
+- Existing-file inspection is read-only and recognizes Health Bridge workbooks.
+- Android 14 compatibility: history/background Health Connect permissions are only
+  requested when the device's Health Connect module defines them. Older Android 14
+  builds import the available 30 days instead of three months, show a compatibility
+  note, and refresh while the app is open instead of sticking on "Access needed".
+- Releases 1.0.1+ are signed with a persistent repository keystore held in GitHub
+  Actions secrets, and the release workflow verifies the expected signing
+  certificate before publishing. (1.0.0 was debug-signed; uninstall it once.)
+
+Export correctness
+- Zepp Cloud sleep now keeps older cloud-only nights and nights omitted by a
+  partial response; only nights returned by Zepp or superseded by a Zepp Health
+  Connect session are retired, and disconnecting Zepp clears them explicitly.
+- Sleep deduplication only matches Health Connect sleep from the Zepp source app.
+- Daily sleep selects the main night by session duration (preferring Zepp when
+  present), so an unstaged overnight session is never replaced by a staged nap or
+  a later short session from another source.
+- Nutrition inspection no longer writes health data to nutrition-inspection.json.
+  Pagination always completes for the total; only the detailed entry list is capped
+  at 5,000 with explicit recordCount/entriesTruncated/complete metadata.
+- Export destination is captured with a revision at sync start and checked before
+  writing and acknowledging; replacing the file mid-sync cannot report results
+  against the wrong destination. Manual sync requests during a running sync set a
+  persisted resync flag so the active worker runs another pass instead of dropping
+  the request.
+- Choosing a new destination clears the previous file's last-sync timestamp and
+  shows an initial-sync state until the new file has been written.
+- Export states are explicit (queued, reading, preparing, writing, success, paused,
+  permission required, file unavailable, retry pending, failed); UI wording no
+  longer controls behavior.
+- Workouts are indexed once per sync (elapsed split across local midnights and
+  metrics by start date) instead of rescanning all history for every dirty date.
+
+Performance and maintenance
+- Workbooks are streamed row by row from database cursors into ZIP entries, written
+  to a validated app-private temp file, then copied to the chosen document. The
+  sync budget and stop checks apply during workbook generation.
+- Export page history summary is loaded off the UI thread, cached, and refreshed at
+  most once a minute or after a successful sync instead of querying SQLite on the
+  main thread every five seconds. Added a records(type,start_ms) index.
+- Bounded growth: old completed meal-journal intents are retired after 30 days
+  (pending intents are kept), and Zepp refresh handled-ids are capped at 256.
+- HealthStore uses one app-scoped callback executor instead of one per instance.
+- Pairing token rotation reports persistence failures and keeps the previous token
+  active; copied pairing tokens are marked sensitive on the clipboard.
+- Watch relay detects an occupied loopback port (for example both editions running
+  at once) and reports "Port 52841 in use" instead of a generic reconnect loop.
+- Read Me notes document Zepp Cloud provenance (zepp-cloud: record ids) and that
+  inferred Zepp REM minutes are calculated estimates.
+
 Health Bridge Public 1.0.0 - first public edition
 
 First open-source release, forked from the private Health Bridge 0.4.57 codebase

@@ -7,9 +7,17 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * Storage Access Framework access to the single local health workbook.
@@ -25,67 +33,112 @@ final class ExportFile {
         UnavailableException(String message) { super(message); }
     }
 
+    /** Read-only information about an existing document picked by the user. */
+    record Existing(String name, boolean healthBridgeWorkbook) { }
+
     private ExportFile() {}
 
     static Intent createIntent() {
         return new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(MIME)
-                .putExtra(Intent.EXTRA_TITLE, DEFAULT_NAME);
+                .putExtra(Intent.EXTRA_TITLE, DEFAULT_NAME)
+                .putExtra(Intent.EXTRA_LOCAL_ONLY, true);
     }
 
     static Intent openIntent() {
         return new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
-                .setType(MIME);
+                .setType(MIME)
+                .putExtra(Intent.EXTRA_LOCAL_ONLY, true);
     }
 
     /**
-     * Takes persistable read/write access, updates prefs and releases the previous document.
-     * Returns true when access was persisted across app restarts.
+     * Inspects an existing document read-only so the UI can show an explicit
+     * replacement warning. Never opens the document for writing.
      */
-    static boolean accept(Context context, Uri uri) {
-        if (uri == null) throw new IllegalArgumentException("No file selected");
-        ContentResolver resolver = context.getContentResolver();
-        var settings = new ExportSettings(context);
-        String previous = settings.localUri();
-        boolean persisted = false;
-        try {
-            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            persisted = true;
-        } catch (SecurityException | UnsupportedOperationException error) {
-            // Some providers grant only a temporary URI. Keep going if write access
-            // is already held for this process; otherwise ask for another location.
-            if (!canWrite(resolver, uri) || !openable(resolver, uri)) {
-                throw new IllegalStateException("This location cannot keep file access for sync. Choose Documents or Downloads instead.");
-            }
-        }
+    static Existing inspect(Context context, Uri uri) {
         String name = displayName(context, uri);
-        settings.setLocalFile(uri.toString(), name);
-        if (!previous.isEmpty() && !previous.equals(uri.toString())) release(resolver, Uri.parse(previous));
-        return persisted;
+        boolean healthBridge = false;
+        try (InputStream input = context.getContentResolver().openInputStream(uri)) {
+            if (input != null) healthBridge = isHealthBridgeWorkbook(input);
+        } catch (Exception ignored) {
+            // Unreadable or non-local documents are treated as unrelated files.
+        }
+        return new Existing(name, healthBridge);
     }
 
-    private static boolean openable(ContentResolver resolver, Uri uri) {
-        try (OutputStream ignored = resolver.openOutputStream(uri, "wt")) {
-            return ignored != null;
+    static boolean isHealthBridgeWorkbook(InputStream raw) {
+        try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
+            boolean coreCreator = false;
+            boolean daily = false, weekly = false, measurements = false, workouts = false, readMe = false;
+            ZipEntry entry;
+            int entries = 0;
+            while ((entry = zip.getNextEntry()) != null && entries++ < 64) {
+                String name = entry.getName();
+                if ("docProps/core.xml".equals(name)) {
+                    coreCreator = readLimited(zip, 16384).contains("Health Bridge");
+                } else if ("xl/workbook.xml".equals(name)) {
+                    String xml = readLimited(zip, 65536);
+                    daily = xml.contains("name=\"Daily\"");
+                    weekly = xml.contains("name=\"Weekly\"");
+                    measurements = xml.contains("name=\"Measurements\"");
+                    workouts = xml.contains("name=\"Workouts\"");
+                    readMe = xml.contains("name=\"Read Me\"");
+                }
+            }
+            return coreCreator || (daily && weekly && measurements && workouts && readMe);
         } catch (Exception error) {
             return false;
         }
     }
 
-    static boolean persistedWrite(Context context, Uri uri) {
-        return canWrite(context.getContentResolver(), uri);
+    private static String readLimited(InputStream input, int limit) throws IOException {
+        var buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[2048];
+        int remaining = limit;
+        while (remaining > 0) {
+            int read = input.read(chunk, 0, Math.min(chunk.length, remaining));
+            if (read < 0) break;
+            buffer.write(chunk, 0, read);
+            remaining -= read;
+        }
+        return buffer.toString(StandardCharsets.UTF_8.name());
     }
 
-    private static boolean canWrite(ContentResolver resolver, Uri uri) {
+    /**
+     * Takes persistable read and write access, updates prefs and releases the
+     * previous document. No document content is opened or modified here.
+     */
+    static void accept(Context context, Uri uri) {
+        if (uri == null) throw new IllegalArgumentException("No file selected");
+        ContentResolver resolver = context.getContentResolver();
+        var settings = new ExportSettings(context);
+        String previous = settings.localUri();
+        try {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (SecurityException | UnsupportedOperationException error) {
+            throw new IllegalStateException("This location cannot keep file access for sync. Choose Documents or Downloads instead.");
+        }
+        if (!hasPersisted(resolver, uri, true) || !hasPersisted(resolver, uri, false)) {
+            throw new IllegalStateException("This location cannot keep write access for sync. Choose Documents or Downloads instead.");
+        }
+        String name = displayName(context, uri);
+        settings.setLocalFile(uri.toString(), name);
+        if (!previous.isEmpty() && !previous.equals(uri.toString())) release(resolver, Uri.parse(previous));
+    }
+
+    static boolean persistedWrite(Context context, Uri uri) {
+        return hasPersisted(context.getContentResolver(), uri, true);
+    }
+
+    private static boolean hasPersisted(ContentResolver resolver, Uri uri, boolean write) {
         try {
             for (var permission : resolver.getPersistedUriPermissions()) {
-                if (permission.getUri().equals(uri) && permission.isWritePermission()) return true;
+                if (permission.getUri().equals(uri) && (write ? permission.isWritePermission() : permission.isReadPermission())) return true;
             }
         } catch (RuntimeException ignored) {
-            // Fall through to the stream check at write time.
-            return true;
+            return false;
         }
         return false;
     }
@@ -119,27 +172,38 @@ final class ExportFile {
         return DEFAULT_NAME;
     }
 
-    /**
-     * Replaces the document contents with a complete workbook that was already
-     * built (and therefore validated) in memory. A missing document, revoked
-     * permission or deleted file raises UnavailableException; other write
-     * failures raise IOException so the worker can retry without advancing
-     * its export checkpoint.
-     */
-    static void write(Context context, Uri uri, byte[] bytes) throws IOException {
-        ContentResolver resolver = context.getContentResolver();
-        if (!canWrite(resolver, uri)) {
+    private static OutputStream openForReplace(ContentResolver resolver, Uri uri) throws IOException {
+        if (!hasPersisted(resolver, uri, true)) {
             throw new UnavailableException("The health file is no longer accessible. Choose the file again in Health Export.");
         }
-        try (OutputStream output = resolver.openOutputStream(uri, "wt")) {
+        try {
+            OutputStream output = resolver.openOutputStream(uri, "wt");
             if (output == null) throw new UnavailableException("The health file is missing. Choose the file again in Health Export.");
-            output.write(bytes);
-            output.flush();
+            return output;
         } catch (SecurityException | FileNotFoundException error) {
             throw new UnavailableException("The health file is missing or was moved. Choose the file again in Health Export.");
         } catch (IllegalArgumentException error) {
             // e.g. ProviderNotFoundException from a removed documents provider.
             throw new UnavailableException("The health file provider is unavailable. Choose the file again in Health Export.");
+        }
+    }
+
+    /** Replaces the document contents with a complete workbook that was already built in memory. */
+    static void write(Context context, Uri uri, byte[] bytes) throws IOException {
+        try (OutputStream output = openForReplace(context.getContentResolver(), uri)) {
+            output.write(bytes);
+            output.flush();
+        }
+    }
+
+    /** Replaces the document contents by streaming a complete, validated temporary workbook file. */
+    static void writeFile(Context context, Uri uri, File source) throws IOException {
+        try (OutputStream output = openForReplace(context.getContentResolver(), uri);
+             InputStream input = new FileInputStream(source)) {
+            byte[] buffer = new byte[65536];
+            int read;
+            while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
+            output.flush();
         }
     }
 

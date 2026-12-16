@@ -1,5 +1,6 @@
 package se.farmfield.healthbridge;
 
+import android.database.Cursor;
 import org.junit.*;
 import org.junit.runner.RunWith;
 import org.robolectric.*;
@@ -37,6 +38,15 @@ public class ExportDatabaseTest {
         assertEquals("",db.getMeta("pending_export_time",""));assertEquals("pending-2",db.getMeta("committed_token",""));
         db.close();db=new ExportDatabase(RuntimeEnvironment.getApplication());
         assertEquals("2026-11-30T12:05:00Z",db.getMeta("last_success",""));assertNotNull(db.record("meal"));
+    }
+    @Test public void reopeningCreatesTheTypeIndexWithoutChangingSchemaVersion(){
+        try(Cursor c=db.getReadableDatabase().rawQuery("SELECT name FROM sqlite_master WHERE type='index' AND name='records_type_start'",null)){
+            assertTrue("Summary/type index must exist on existing and new databases",c.moveToFirst());
+        }
+        db.close();db=new ExportDatabase(RuntimeEnvironment.getApplication());
+        try(Cursor c=db.getReadableDatabase().rawQuery("SELECT name FROM sqlite_master WHERE type='index' AND name='records_type_start'",null)){
+            assertTrue(c.moveToFirst());
+        }
     }
     @Test public void measurementsExcludeActivityTypesAndSummaryCountsPreparedHistory() throws Exception {
         db.stagePage(List.of(food("meal",620)),List.of(),"p1","delta",null,null);db.commitExport("t");
@@ -89,20 +99,53 @@ public class ExportDatabaseTest {
         var wake=LocalDate.of(2026,12,13);var start=Instant.parse("2026-12-13T03:30:00Z");var end=Instant.parse("2026-12-13T10:44:00Z");
         var cloud=new ExportRecord(ZeppSleep.ID_PREFIX+wake,"sleep",ZeppSleep.SOURCE,start,end);
         cloud.value("sleep_min",426d);cloud.day(wake).put("sleep_min",426d);
-        db.stageCloud(List.of(cloud),Set.of(cloud.id));
+        db.stageCloud(List.of(cloud),Set.of(cloud.id),Set.of(),wake.minusDays(7),wake);
         assertNotNull(db.record(cloud.id));assertFalse(db.hasSleepSession(start,end));
+        // A different app's sleep with the same interval must not suppress the Zepp cloud night.
+        var other=new ExportRecord("other-sleep","sleep","other.app",start,end);
+        other.value("sleep_min",426d);other.day(wake).put("sleep_min",426d);
+        db.stagePage(List.of(other),List.of(),"t0","delta",null,null);
+        assertFalse(db.hasSleepSession(start,end));
+        db.stageCloud(List.of(),Set.of(),Set.of(),wake.minusDays(7),wake);
+        assertNotNull("Cloud night survives a non-Zepp match",db.record(cloud.id));
         var delivered=new ExportRecord("hc-sleep","sleep",ZeppSleep.SOURCE,start,end);
         delivered.value("sleep_min",426d);delivered.day(wake).put("sleep_min",426d);
         db.stagePage(List.of(delivered),List.of(),"t","delta",null,null);
         assertTrue(db.hasSleepSession(start,end));
-        db.stageCloud(List.of(),Set.of());
-        assertNull(db.record(cloud.id));assertNotNull(db.record("hc-sleep"));assertTrue(db.dirtyDates().contains(wake));
+        db.stageCloud(List.of(),Set.of(),Set.of(),wake.minusDays(7),wake);
+        assertNull(db.record(cloud.id));assertNotNull(db.record("hc-sleep"));assertNotNull(db.record("other-sleep"));assertTrue(db.dirtyDates().contains(wake));
+    }
+    @Test public void cloudHistoryRetainsOlderNightsAndPartialResponsesUntilHealthConnectCatchesUpOrUserDisconnects() throws Exception {
+        LocalDate latest=LocalDate.of(2026,12,16);
+        var clouds=new ArrayList<ExportRecord>();
+        for(int i=0;i<10;i++){
+            LocalDate wake=latest.minusDays(i);
+            var r=new ExportRecord(ZeppSleep.ID_PREFIX+wake,"sleep",ZeppSleep.SOURCE,wake.minusDays(1).atTime(23,0).toInstant(ZoneOffset.UTC),wake.atTime(6,0).toInstant(ZoneOffset.UTC));
+            r.value("sleep_min",420d);r.day(wake).put("sleep_min",420d);clouds.add(r);
+        }
+        // Initial fetch stores ten cloud-only nights.
+        db.stageCloud(clouds,clouds.stream().map(r->r.id).collect(java.util.stream.Collectors.toSet()),Set.of(),latest.minusDays(9),latest);
+        for(var r:clouds)assertNotNull(r.id,db.record(r.id));
+        // Later fetches only cover seven days; the three older unmatched nights must survive.
+        LocalDate from=latest.minusDays(6),to=latest;
+        var recent=clouds.subList(0,7);
+        var keep=recent.stream().map(r->r.id).collect(java.util.stream.Collectors.toSet());
+        var seen=new HashSet<>(keep);
+        db.stageCloud(recent,keep,seen,from,to);
+        for(int i=7;i<10;i++)assertNotNull("Old cloud night "+i+" must be preserved",db.record(clouds.get(i).id));
+        // A partial response omitting recent nights preserves those nights while unmatched.
+        var partial=clouds.subList(0,2);
+        db.stageCloud(partial,partial.stream().map(r->r.id).collect(java.util.stream.Collectors.toSet()),partial.stream().map(r->r.id).collect(java.util.stream.Collectors.toSet()),from,to);
+        for(var r:clouds)assertNotNull("Omitted cloud night stays until Health Connect delivers it",db.record(r.id));
+        // Explicit disconnect removes every cloud-derived night.
+        db.clearCloud();
+        for(var r:clouds)assertNull(db.record(r.id));
     }
     @Test public void aFullHealthConnectRescanKeepsCloudDerivedNights() throws Exception {
         var wake=LocalDate.of(2026,12,13);var start=Instant.parse("2026-12-13T03:30:00Z");var end=Instant.parse("2026-12-13T10:44:00Z");
         var cloud=new ExportRecord(ZeppSleep.ID_PREFIX+wake,"sleep",ZeppSleep.SOURCE,start,end);
         cloud.value("sleep_min",426d);cloud.day(wake).put("sleep_min",426d);
-        db.stageCloud(List.of(cloud),Set.of(cloud.id));
+        db.stageCloud(List.of(cloud),Set.of(cloud.id),Set.of(),wake.minusDays(7),wake);
         var stale=new ExportRecord("stale-hc","sleep",ZeppSleep.SOURCE,start.minusSeconds(86400),end.minusSeconds(86400));
         stale.value("sleep_min",300d);stale.day(wake.minusDays(1)).put("sleep_min",300d);
         db.stagePage(List.of(stale),List.of(),"old","old",null,null);

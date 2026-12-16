@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create (for example v1.0.0). Defaults to v<versionName>.'
+        description: 'Release tag to create (for example v1.0.1). Defaults to v<versionName>.'
         required: false
         default: ''
 
@@ -41,10 +41,25 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
-      - name: Run unit tests and assemble debug APK
+      - name: Decode release signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.HEALTH_BRIDGE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "Missing repository secret HEALTH_BRIDGE_KEYSTORE_BASE64; refusing to publish an unsigned or debug-signed release."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/health-bridge-release.jks"
+          echo "HEALTH_BRIDGE_KEYSTORE_PATH=$RUNNER_TEMP/health-bridge-release.jks" >> "$GITHUB_ENV"
+
+      - name: Run unit tests and assemble signed release APK
+        env:
+          HEALTH_BRIDGE_KEYSTORE_PASSWORD: ${{ secrets.HEALTH_BRIDGE_KEYSTORE_PASSWORD }}
+          HEALTH_BRIDGE_KEY_ALIAS: ${{ secrets.HEALTH_BRIDGE_KEY_ALIAS }}
+          HEALTH_BRIDGE_KEY_PASSWORD: ${{ secrets.HEALTH_BRIDGE_KEY_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
-            if ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug; then
+            if ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease; then
               exit 0
             fi
             echo "Gradle attempt $attempt failed; retrying in 20 seconds..."
@@ -52,11 +67,13 @@ jobs:
           done
           exit 1
 
-      - name: Verify APK package, version, universal binary and signature
+      - name: Verify APK package, version, universal binary and expected release signer
         id: verify
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ secrets.HEALTH_BRIDGE_SIGNER_SHA256 }}
         run: |
           set -o pipefail
-          pwsh -NoProfile -File tools/verify-apk.ps1 | tee verify.json
+          pwsh -NoProfile -File tools/verify-apk.ps1 -Apk app/build/outputs/apk/release/app-release.apk -ExpectedSignerSha256 "$EXPECTED_SIGNER_SHA256" | tee verify.json
           VERSION=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
@@ -66,7 +83,7 @@ jobs:
           VERSION="${{ steps.verify.outputs.version }}"
           mkdir -p dist
           APK="dist/health-bridge-public-${VERSION}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
           sha256sum "$APK" > "${APK}.sha256"
           echo "apk=$APK" >> "$GITHUB_OUTPUT"
 
@@ -95,3 +112,7 @@ jobs:
           files: |
             ${{ steps.stage.outputs.apk }}
             ${{ steps.stage.outputs.apk }}.sha256
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/health-bridge-release.jks"

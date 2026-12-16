@@ -25,19 +25,48 @@ final class HealthExportReader implements AutoCloseable {
         TYPES.put(ExerciseSessionRecord.class,"EXERCISE");TYPES.put(BodyFatRecord.class,"BODY_FAT");TYPES.put(BodyWaterMassRecord.class,"BODY_WATER_MASS");
         TYPES.put(LeanBodyMassRecord.class,"LEAN_BODY_MASS");TYPES.put(BoneMassRecord.class,"BONE_MASS");TYPES.put(HeightRecord.class,"HEIGHT");TYPES.put(BasalMetabolicRateRecord.class,"BASAL_METABOLIC_RATE");
     }
-    static String[] permissions() {
+    /** All export permissions including the optional history/background pair. */
+    static String[] permissions() { return permissionsFor(true, true); }
+    /**
+     * Permissions this device can actually grant. History and background read arrived with
+     * Android U extension 13 / newer Health Connect modules; older Android 14 builds do not
+     * define them, so requesting them forever would leave export stuck on "Access needed".
+     */
+    static String[] permissions(Context context) { return permissionsFor(supportsHistory(context), supportsBackground(context)); }
+    static String[] permissionsFor(boolean history, boolean background) {
         var result=new ArrayList<String>();for(String type:TYPES.values())result.add("android.permission.health.READ_"+type);
-        result.add(HealthPermissions.READ_HEALTH_DATA_HISTORY);result.add(HealthPermissions.READ_HEALTH_DATA_IN_BACKGROUND);return result.toArray(new String[0]);
+        if(history)result.add(HealthPermissions.READ_HEALTH_DATA_HISTORY);
+        if(background)result.add(HealthPermissions.READ_HEALTH_DATA_IN_BACKGROUND);
+        return result.toArray(new String[0]);
+    }
+    static boolean supportsHistory(Context context){ return permissionDeclared(context,HealthPermissions.READ_HEALTH_DATA_HISTORY); }
+    static boolean supportsBackground(Context context){ return permissionDeclared(context,HealthPermissions.READ_HEALTH_DATA_IN_BACKGROUND); }
+    private static boolean permissionDeclared(Context context,String permission){
+        try{ context.getPackageManager().getPermissionInfo(permission,0); return true; }
+        catch(PackageManager.NameNotFoundException missing){ return false; }
+    }
+    static String compatibilityNote(Context context){ return compatibilityNote(supportsHistory(context),supportsBackground(context)); }
+    static String compatibilityNote(boolean history,boolean background){
+        if(history&&background)return "";
+        var missing=new ArrayList<String>();
+        if(!history)missing.add("health history older than 30 days");
+        if(!background)missing.add("background reads");
+        return "This device's Health Connect version does not support "+String.join(" or ",missing)+". Export uses the data available to Health Bridge.";
     }
     static List<String> missing(Context context) {
-        var result=new ArrayList<String>();for(String permission:permissions())if(context.checkSelfPermission(permission)!=PackageManager.PERMISSION_GRANTED)result.add(permission.substring(permission.lastIndexOf('.')+1));return result;
+        var result=new ArrayList<String>();for(String permission:permissions(context))if(context.checkSelfPermission(permission)!=PackageManager.PERMISSION_GRANTED)result.add(permission.substring(permission.lastIndexOf('.')+1));return result;
     }
     private final HealthConnectManager manager;
     private final ExecutorService callbacks=Executors.newSingleThreadExecutor();
     private final ZoneId zone;
+    private final int initialHistoryDays;
     private final Set<String> activitySources=new TreeSet<>();
     Set<String> activitySources(){return Set.copyOf(activitySources);}
-    HealthExportReader(Context context,ZoneId zone) { manager=context.getSystemService(HealthConnectManager.class);this.zone=zone; }
+    HealthExportReader(Context context,ZoneId zone) { manager=context.getSystemService(HealthConnectManager.class);this.zone=zone;this.initialHistoryDays=supportsHistory(context)?92:30; }
+    private Instant defaultHistoryStart(Instant end){
+        if(initialHistoryDays>=92)return LocalDate.now(zone).minusMonths(3).atStartOfDay(zone).toInstant();
+        return end.minusSeconds(initialHistoryDays*86400L);
+    }
     private static <T> OutcomeReceiver<T,HealthConnectException> receiver(CompletableFuture<T> future) {
         return new OutcomeReceiver<>() {public void onResult(T result){future.complete(result);}public void onError(HealthConnectException error){future.completeExceptionally(error);}};
     }
@@ -48,8 +77,9 @@ final class HealthExportReader implements AutoCloseable {
     }
     private void startScan(ExportDatabase db) throws Exception {
         // Capture the token BEFORE scanning so changes during backfill are replayed.
-        db.meta("scan_token",newToken());db.meta("scan_type","0");db.meta("scan_page","-1");db.meta("scan_end",Instant.now().toString());
-        if(db.getMeta("history_start","").isEmpty())db.meta("history_start",LocalDate.now(zone).minusMonths(3).atStartOfDay(zone).toInstant().toString());
+        Instant now=Instant.now();
+        db.meta("scan_token",newToken());db.meta("scan_type","0");db.meta("scan_page","-1");db.meta("scan_end",now.toString());
+        if(db.getMeta("history_start","").isEmpty())db.meta("history_start",defaultHistoryStart(now).toString());
         db.meta("scan_generation",UUID.randomUUID().toString());
         db.meta("scan_signature",signature());
     }
@@ -84,7 +114,7 @@ final class HealthExportReader implements AutoCloseable {
         while(index<types.size()){
             if(stopped.getAsBoolean()||System.currentTimeMillis()>deadline)return false;
             var builder=new ReadRecordsRequestUsingFilters.Builder(types.get(index)).setPageSize(500)
-                .setTimeRangeFilter(new TimeInstantRangeFilter.Builder().setStartTime(Instant.parse(db.getMeta("history_start",end.minusSeconds(92L*86400).toString()))).setEndTime(end).build());
+                .setTimeRangeFilter(new TimeInstantRangeFilter.Builder().setStartTime(Instant.parse(db.getMeta("history_start",end.minusSeconds(initialHistoryDays*86400L).toString()))).setEndTime(end).build());
             if(page!=-1)builder.setPageToken(page);
             CompletableFuture<ReadRecordsResponse<Record>> future=new CompletableFuture<>();manager.readRecords(builder.build(),callbacks,receiver(future));
             ReadRecordsResponse<Record> response;
@@ -95,7 +125,7 @@ final class HealthExportReader implements AutoCloseable {
             page=response.getNextPageToken();if(page==-1)index++;
             db.stagePage(records,List.of(),null,generation,String.valueOf(index),String.valueOf(page));
         }
-        db.finishScan(generation,Instant.parse(db.getMeta("history_start",end.minusSeconds(92L*86400).toString())));db.meta("types_signature",signature());return true;
+        db.finishScan(generation,Instant.parse(db.getMeta("history_start",end.minusSeconds(initialHistoryDays*86400L).toString())));db.meta("types_signature",signature());return true;
     }
     private void markDays(ExportRecord record) {
         LocalDate first=record.start.atZone(zone).toLocalDate(),last=record.end.minusNanos(record.end.isAfter(record.start)?1:0).atZone(zone).toLocalDate();

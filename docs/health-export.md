@@ -2,7 +2,7 @@
 
 Health Bridge Public keeps a durable local mirror of your Health Connect
 history and rewrites **one local spreadsheet file** that you choose on the
-phone. Nothing is uploaded to a cloud service. The Google Drive / Google Sheets
+phone. Health Bridge itself uploads nothing. The Google Drive / Google Sheets
 export from the private build is intentionally absent.
 
 ## Choosing the file
@@ -11,13 +11,24 @@ export from the private build is intentionally absent.
 2. Tap **Create or replace health file**. Android's Storage Access Framework
    opens with the default name `Health Bridge.xlsx` and the `.xlsx` MIME type.
    Pick a location such as **Documents** or **Downloads**.
-   Alternatively, **Use an existing file** picks an existing `.xlsx` file
-   (the workbook is replaced on the next sync).
-3. The app calls `takePersistableUriPermission` for read and write access and
-   stores the document URI in the `health_export` preferences (`local_uri`,
-   `local_name`). When you replace the file, the previous URI permission is
-   released.
-4. A health file being chosen is what enables export. **Update health file**
+   Both pickers request local-only storage (`EXTRA_LOCAL_ONLY`), so
+   cloud-backed document providers are hidden where the picker supports it.
+   No app can prevent a local folder from being synchronized by another app;
+   avoid choosing a folder that another sync app manages.
+3. **Use an existing file** picks an existing `.xlsx` file. Because sync
+   replaces the whole document, the app first shows a confirmation dialog with
+   the real filename and a warning that all sheets and contents will be
+   replaced. It detects a previous Health Bridge workbook and describes it as
+   such, and offers **Create new file** as the safe alternative. Nothing is
+   accepted until you confirm.
+4. Accepting a file calls `takePersistableUriPermission` for read and write
+   access and verifies both persisted grants without opening the document for
+   writing. The URI is stored in the `health_export` preferences (`local_uri`,
+   `local_name`, plus a destination revision counter). When you replace the
+   file, the previous URI permission is released and the previous destination's
+   `last_success` timestamp is cleared. Read-only or non-persistable locations
+   are rejected before touching the document.
+5. A health file being chosen is what enables export. **Update health file**
    runs a sync immediately; **Pause hourly sync** stops the periodic worker
    while keeping the file selected, and **Resume hourly sync** (or Update)
    turns it back on.
@@ -37,7 +48,7 @@ The workbook contains five sheets, in this order:
 | `Weekly` | One row per ISO week present in `Daily`: totals, coverage counts, weighted averages, weight/body-composition trend helpers and daily averages. |
 | `Measurements` | One row per individual record: nutrition, sleep, blood pressure, weight, body composition, HRV, resting heart rate, SpO2, height, BMR and exercise sessions. Activity buckets (steps, distance, active/total calories, heart-rate sample series) are not measurement rows. |
 | `Workouts` | One row per exercise session with duration, contained-record distance/energy subtotals, heart-rate samples and status columns. |
-| `Read Me` | Three columns (`Tab`, `Column`, `Note`) documenting every exported column using `ExportTables.note(tab, column)`. Blank means no measurement, not zero. |
+| `Read Me` | Three columns (`Tab`, `Column`, `Note`) documenting every exported column using `ExportTables.note(tab, column)`. Blank means no measurement, not zero. Notes also explain that Zepp Cloud sleep rows are identified by the `zepp-cloud:<wake date>` record id prefix and that inferred Zepp REM minutes are calculated estimates. |
 
 Headers are exactly `ExportTables.DAILY`, `ExportTables.WEEKLY`,
 `ExportTables.MEASUREMENTS` and `WorkoutExport.HEADERS` (56, 92, 35 and 27
@@ -52,43 +63,74 @@ bytes.
 
 ## Sync pipeline
 
-`HealthExportWorker` runs serialized under a static lock:
+`HealthExportWorker` runs serialized under a static lock. A manual request made
+while a sync is running sets a persisted `resync_pending` flag; the active
+worker consumes it and runs a follow-up pass (up to three consecutive passes)
+instead of dropping the request. A new file selection also increments the
+destination revision and requests a resync.
 
 1. **Health Connect collect** (`HealthExportReader.collect`): initial resumable
    scan of the available history plus changelog deltas. Records are normalized
    and stored in `health-export.db` (`records`, `parts`, `dirty_dates`,
    `dirty_measurements`). Interrupted scans and deltas resume from stored
    tokens; replaying pages is idempotent.
+   - The initial history window is about three months when the device defines
+     `READ_HEALTH_DATA_HISTORY` (Android U extension 13 / newer Health Connect
+     modules). On older Android 14 builds that permission does not exist, so it
+     is not requested and the initial window is the accessible 30 days.
+     `READ_HEALTH_DATA_IN_BACKGROUND` is likewise requested only when defined;
+     without it, a background read denied by Health Connect is reported as a
+     limitation and the file refreshes while Health Bridge is open.
 2. **Zepp Cloud** (when a session is connected): fetches the last 7 days of
-   nightly sleep. A night is replaced by the Health Connect session once Health
-   Connect delivers the same start/end interval (within two minutes). Cloud
-   nights survive full Health Connect rescans. Empty/unreadable responses keep
-   existing nights. Offline failures keep existing nights and are retried on
-   the next sync. This step runs even while hourly export is paused, so
-   connecting Zepp validates immediately.
-3. **Prepare daily rows** for dirty dates (`ExportTables.daily` with
-   `WorkoutExport.daily`), including today and yesterday, and keep the result
-   in the `daily` table. The `body_composition_schema` and
-   `sleep_selection_schema` migrations mark all known dates dirty once.
-4. **Prepare workout cache** (`workout:<session id>` meta rows) using
+   nightly sleep. This step runs during scheduled hourly syncs (a recurring
+   background request to Zepp while connected) and even while hourly export is
+   paused, so connecting Zepp validates immediately. A night is replaced by
+   the Health Connect session once Health Connect delivers the same start/end
+   interval (within two minutes) from the **same Zepp source application**;
+   sleep from other apps never suppresses a Zepp cloud night. Cloud nights
+   survive full Health Connect rescans. Nights older than the requested window
+   are preserved, and nights inside the window omitted by a partial response
+   are kept until Health Connect delivers the matching Zepp session or you
+   explicitly disconnect Zepp Cloud. Empty/unreadable responses keep existing
+   nights. Offline failures keep existing nights and are retried on the next
+   sync.
+3. **Prepare workout cache** (`workout:<session id>` meta rows) using
    contained distance/active-energy spans and in-session heart-rate samples.
    Cached rows keep their values between syncs; only `last_synced_at` is
    refreshed in the exported row. A change to exercise, heart rate, distance or
-   active-calorie inputs invalidates the affected sessions' caches.
-5. **Build the workbook in memory** (`LocalWorkbook.bytes`) from all prepared
-   daily rows, weekly aggregates, all measurement rows and cached workout rows.
-6. **Write the SAF document** (`ExportFile.write`): persisted write permission
-   is checked first, then the document is opened with mode `"wt"` and the
-   complete byte array is written.
-7. **Acknowledge** only after the write succeeds: `commitExport` moves the
-   pending Health Connect token to committed, clears dirty markers and the
-   pending batch timestamp, and records `last_success` (also mirrored to
-   preferences for the notification and tab status).
+   active-calorie inputs invalidates the affected sessions' caches. All
+   workout rows are pre-parsed and indexed once per sync (elapsed minutes split
+   across local midnights; counts and distance/energy subtotals keyed by session
+   start date), so dirty-date preparation does not rescan all history per date.
+4. **Prepare daily rows** for dirty dates (`ExportTables.daily` with the
+   pre-indexed `WorkoutExport.daily`), including today and yesterday, and keep
+   the result in the `daily` table. The `body_composition_schema` and
+   `sleep_selection_schema` migrations mark all known dates dirty once.
+5. **Build and validate the workbook** in an app-private temporary file
+   (`LocalWorkbook.write` → `XlsxWriter.write`): database cursors stream rows
+   directly into each ZIP entry, keeping peak memory bounded. The sync's
+   eight-minute budget and pause/destination-change checks are evaluated while
+   rows are produced. The finished ZIP is verified to contain the workbook,
+   styles and all five worksheets.
+6. **Write the SAF document** (`ExportFile.writeFile`): persisted write
+   permission is checked, then the document is opened with mode `"wt"` and the
+   validated temp file is streamed into it. The temp file is deleted.
+7. **Acknowledge** only after the write succeeds and only if the destination URI
+   and revision are still current: `commitExport` moves the pending Health
+   Connect token to committed, clears dirty markers and the pending batch
+   timestamp, and records database `last_success`. Preferences record the
+   destination's `last_success` and explicit sync state only if that destination
+   is still selected. If the file changed mid-sync, the old run writes nothing
+   confirmed to the new destination, another pass is queued, and the new file
+   starts without the previous file's success timestamp.
 
 Each sync is a full rewrite of the workbook from the local database, so
 repeated syncs are idempotent and deleted records disappear from the file.
 The periodic worker is hourly with exponential backoff and has no network
-constraint; Android may shift the timing to save battery.
+constraint; Android may shift the timing to save battery. Export states are
+stored explicitly (`QUEUED`, `READING`, `PREPARING`, `WRITING`, `SUCCESS`,
+`PAUSED`, `PERMISSION_REQUIRED`, `FILE_UNAVAILABLE`, `RETRY_PENDING`, `FAILED`)
+so the status UI does not depend on matching English message text.
 
 ### Failure handling
 
@@ -96,26 +138,36 @@ constraint; Android may shift the timing to save battery.
   committed until the workbook write completes, so the next run replays the
   pending delta safely.
 - **Missing or revoked file:** `ExportFile.UnavailableException` becomes a
-  failure result with a status message. The app does not crash, does not touch
-  the local database, and retries after you choose the file again.
+  failure result with state `FILE_UNAVAILABLE` and a status message. The app
+  does not crash, does not touch the local database, and retries after you
+  choose the file again.
 - **Write error (disk full, provider error):** no acknowledgement; the worker
   retries with backoff and reports that the file could not be written.
-- **SAF replace semantics:** the workbook is fully built and XML-escaped in
-  memory before the stream is opened, so no partial workbook is ever generated
-  by the app. Storage Access Framework documents do not offer an atomic
-  rename/replace guarantee for all providers; a power loss or provider crash in
-  the middle of the final stream copy can leave the document truncated. The
-  next successful sync rewrites the complete file. Avoid editing the file in
-  another app at the same time as a sync.
+- **Destination changed mid-sync:** the sync aborts before writing or reporting
+  against the wrong file, sets `resync_pending`, and the active worker runs
+  another pass for the new destination.
+- **SAF replace semantics:** the workbook is fully built, ZIP-validated and
+  streamed from a private temp file before the SAF stream is opened, so the app
+  never generates a partial workbook and never opens the destination for
+  writing during validation. Storage Access Framework documents do not offer an
+  atomic rename/replace guarantee for all providers; a power loss or provider
+  crash in the middle of the final stream copy can leave the document truncated.
+  The next successful sync rewrites the complete file. Avoid editing the file
+  in another app at the same time as a sync.
 
-## Metric semantics (unchanged from the private 0.4.57 pipeline)
+## Metric semantics
 
-- **Sleep:** Daily uses the longest nightly sleep session of each wake date
-  (session end date in the export timezone), preferring the Zepp source when
-  present. Other fragments stay in `Measurements`. Zepp Cloud fills the most
-  recent nights until Health Connect delivers the same session, then Health
-  Connect is preferred. Unstaged sleep has `sleep_session_min` but no invented
-  `sleep_min`.
+- **Sleep:** Daily uses the main nightly session of each wake date (session end
+  date in the export timezone). Candidates are ranked by session duration
+  (`sleep_session_min`, falling back to `sleep_min`) and then asleep minutes,
+  so an unstaged eight-hour overnight session beats a staged 30-minute nap and
+  its `sleep_min` stays blank rather than being invented. When any Zepp sleep
+  session exists for the date, Zepp sessions are preferred; otherwise the
+  longest session across all sources wins regardless of which one started
+  later. Other sessions stay in `Measurements`. Zepp Cloud fills the most
+  recent nights until Health Connect delivers the same session from the Zepp
+  source, then Health Connect is preferred. Cloud-only nights older than the
+  latest 7-day fetch are retained.
 - **Missing values:** blank, never carried forward and never invented zero.
   A measured zero stays `0`. Coverage counts (`*_records_count`, `*_days`,
   `weigh_in_count`, etc.) show how complete a total is.
@@ -150,13 +202,29 @@ constraint; Android may shift the timing to save battery.
 - `row_index`, `uploaded_rows` — retained for schema stability only; unused by
   the local writer.
 
+`onOpen` adds `records_type_start (type, start_ms)` with `CREATE INDEX IF NOT
+EXISTS`, which is backward-compatible with existing version-1 databases and
+speeds up type counts and summary queries. Any future schema version change
+must add sequential, transactional migrations in `onUpgrade` without dropping
+data.
+
 ## Privacy and security
 
 - The file is only accessed through the user-granted SAF URI; no external
-  storage permissions are requested in the manifest.
+  storage permissions are requested in the manifest. The pickers request
+  local-only storage; this hides cloud providers where supported, but a folder
+  managed by another syncing app is outside Health Bridge's control.
 - No Google account, OAuth client, Drive API or Play services dependency is
   required or included.
 - Zepp Cloud credentials: password never stored; app token encrypted with
   Android Keystore (`SecureTokenStore`, AES-GCM) under its own preference key.
-- Release APKs are debug-signed for sideloading. Data never leaves the phone
-  except for user-triggered Zepp Cloud and optional ChatGPT requests.
+  Once connected, scheduled hourly syncs make recurring background requests to
+  Zepp until you disconnect or pause export.
+- Health Connect history/background permissions are requested only where the
+  device's Health Connect module defines them; older Android 14 builds are told
+  about the 30-day/foreground limitation instead of being left in a permission
+  loop.
+- Release APKs from 1.0.1 onward are signed with a persistent maintainer key
+  whose certificate fingerprint is verified by the release workflow. Data never
+  leaves the phone except for user-enabled Zepp Cloud and optional ChatGPT
+  requests.

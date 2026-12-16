@@ -54,8 +54,10 @@ public final class OnboardingActivity extends Activity {
                 "Allow Health Bridge to read the categories used by the export.");
         healthStatus = BridgeUi.text(this, health, "", 15, BridgeUi.INK, true);
         BridgeUi.gap(this, health, 6);
+        String compatibility = HealthExportReader.compatibilityNote(this);
         BridgeUi.text(this, health,
-                "Android opens Health Connect so you can allow export categories, background access and past data. You can change this at any time.",
+                (compatibility.isEmpty() ? "" : compatibility + "\n\n") +
+                        "Android opens Health Connect so you can allow the export categories available on this device, including background access and past data where supported. You can change this at any time.",
                 13, BridgeUi.MUTED, false);
         BridgeUi.gap(this, health, 10);
         BridgeUi.primary(this, health, "Allow Health Connect access", this::manageHealthAccess);
@@ -65,7 +67,7 @@ public final class OnboardingActivity extends Activity {
         fileStatus = BridgeUi.text(this, file, "", 15, BridgeUi.INK, true);
         BridgeUi.gap(this, file, 6);
         BridgeUi.text(this, file,
-                "Create a new .xlsx file or choose an existing one. It stays where you save it and opens in Excel, Google Sheets or LibreOffice. Sync rewrites the workbook on this phone, so nothing is uploaded to a cloud service.",
+                "Create a new .xlsx file or choose an existing one. It stays where you save it and opens in Excel, Google Sheets or LibreOffice. Sync rewrites the workbook on this phone, so Health Bridge uploads nothing; avoid folders managed by another sync app.",
                 13, BridgeUi.MUTED, false);
         BridgeUi.gap(this, file, 10);
         BridgeUi.primary(this, file, "Create health file", this::createFile);
@@ -115,7 +117,7 @@ public final class OnboardingActivity extends Activity {
         // Platform health permissions are runtime permissions on Android 14+. Requesting them
         // through the activity result flow opens Health Connect's permission screen. The older
         // ACTION_MANAGE_HEALTH_PERMISSIONS entry point is system-protected on some builds.
-        requestPermissions(HealthExportReader.permissions(), HEALTH);
+        requestPermissions(HealthExportReader.permissions(this), HEALTH);
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
@@ -159,12 +161,19 @@ public final class OnboardingActivity extends Activity {
             return;
         }
         Uri uri = data.getData();
+        if (request == FILE_OPEN) {
+            // Replacing an existing document is destructive: confirm with the filename first.
+            ExportConfirm.confirmReplace(this, uri, () -> acceptOnboardingFile(uri), this::createFile);
+            return;
+        }
+        acceptOnboardingFile(uri);
+    }
+
+    private void acceptOnboardingFile(Uri uri) {
         try {
-            boolean persisted = ExportFile.accept(this, uri);
+            ExportFile.accept(this, uri);
             settings.enabled(true);
-            settings.status("Health file selected. Initial sync is queued.");
-            fileError = persisted ? null
-                    : "File chosen, but this location may not keep access after a restart. If sync asks again, choose Documents or Downloads.";
+            fileError = null;
             HealthExportWorker.schedule(this);
             HealthExportWorker.now(this);
         } catch (RuntimeException error) {
@@ -280,7 +289,7 @@ public final class OnboardingActivity extends Activity {
                 HealthExportWorker.LOCK.lock();
                 try {
                     new ZeppSessionStore(this).clear();
-                    try (ExportDatabase db = new ExportDatabase(this)) { db.stageCloud(List.of(), Set.of()); }
+                    try (ExportDatabase db = new ExportDatabase(this)) { db.clearCloud(); }
                 } finally {
                     HealthExportWorker.LOCK.unlock();
                 }

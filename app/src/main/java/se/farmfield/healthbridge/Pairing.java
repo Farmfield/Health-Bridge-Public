@@ -10,6 +10,7 @@ import java.security.SecureRandom;
  */
 final class Pairing {
     private static final String PREFS = "bridge", KEY = "pairing_token";
+    private static volatile String processToken;
 
     private Pairing() {}
 
@@ -17,19 +18,28 @@ final class Pairing {
     static synchronized String token(Context context) {
         var prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String value = prefs.getString(KEY, "");
-        if (!isValid(value)) {
-            value = generate();
-            prefs.edit().putString(KEY, value).commit();
+        if (isValid(value)) {
+            processToken = value;
+            return value;
         }
-        return value;
+        value = generate();
+        if (prefs.edit().putString(KEY, value).commit()) {
+            processToken = value;
+            return value;
+        }
+        // Storage failed: keep one consistent token for this process rather than handing out
+        // a different value to the UI, the relay and the probe on every call.
+        if (processToken == null || !isValid(processToken)) processToken = value;
+        return processToken;
     }
 
-    /** Replaces the token; the caller restarts the relay so it binds with the new value. */
-    static synchronized String rotate(Context context) {
+    /** Replaces the persisted token. Returns false without changing anything if storage fails. */
+    static synchronized boolean rotate(Context context) {
         var prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String value = generate();
-        prefs.edit().putString(KEY, value).commit();
-        return value;
+        if (!prefs.edit().putString(KEY, value).commit()) return false;
+        processToken = value;
+        return true;
     }
 
     static String generate() {

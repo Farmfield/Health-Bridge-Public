@@ -48,10 +48,11 @@ public class PairingTest {
 
     @Test public void rotatingProducesADifferentValidTokenAndPersistsIt() {
         String before = Pairing.token(app);
-        String after = Pairing.rotate(app);
+        assertTrue(Pairing.rotate(app));
+        String after = Pairing.token(app);
         assertTrue(Pairing.isValid(after));
         assertNotEquals(before, after);
-        assertEquals(after, Pairing.token(app));
+        assertEquals(after, app.getSharedPreferences("bridge", 0).getString("pairing_token", ""));
     }
 
     @Test public void portComesFromBuildConfigWithoutAnyBakedInToken() {

@@ -19,6 +19,19 @@ public class HealthExportReaderTest {
     Metadata metadata(){return new Metadata.Builder().setId("12345678-1234-4234-8234-123456789012").setDataOrigin(new DataOrigin.Builder().setPackageName("test.source").build()).build();}
     @Before public void create(){reader=new HealthExportReader(RuntimeEnvironment.getApplication(),zone);}
     @After public void close(){reader.close();}
+    @Test public void optionalHistoryAndBackgroundPermissionsAreRequestedOnlyWhenSupported(){
+        var limited=HealthExportReader.permissionsFor(false,false);
+        assertEquals(19,limited.length);
+        var names=Arrays.asList(limited);
+        assertFalse(names.contains("android.permission.health.READ_HEALTH_DATA_HISTORY"));
+        assertFalse(names.contains("android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"));
+        var full=HealthExportReader.permissionsFor(true,true);
+        assertEquals(21,full.length);
+        assertTrue(Arrays.asList(full).contains("android.permission.health.READ_HEALTH_DATA_HISTORY"));
+        assertTrue(HealthExportReader.compatibilityNote(false,true).contains("30 days"));
+        assertTrue(HealthExportReader.compatibilityNote(true,false).contains("background"));
+        assertEquals("",HealthExportReader.compatibilityNote(true,true));
+    }
     @Test public void boneMassConvertsNativeGramsToKilograms(){
         var record=reader.normalize(new BoneMassRecord.Builder(metadata(),time,Mass.fromGrams(3100)).build());
         assertEquals(3.1,record.values.get("bone_mass_kg"),0);assertEquals("bone_mass",record.type);assertEquals(1d,record.day(time.atZone(zone).toLocalDate()).get("bone_mass_count"),0);

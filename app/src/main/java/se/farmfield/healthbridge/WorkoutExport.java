@@ -39,20 +39,44 @@ final class WorkoutExport {
         row.put("hr_samples_count",samples.getCount());row.put("hr_avg_bpm",ExportTables.cell(samples.getCount()==0?null:samples.getAverage()));
         row.put("hr_min_bpm",samples.getCount()==0?"":samples.getMin());row.put("hr_max_bpm",samples.getCount()==0?"":samples.getMax());return row;
     }
-    static void daily(Map<String,Object> day,LocalDate date,List<Map<String,Object>> workouts,ZoneId zone) {
-        int count=0,distCount=0,energyCount=0;double minutes=0,distance=0,energy=0;
-        Instant first=date.atStartOfDay(zone).toInstant(),last=date.plusDays(1).atStartOfDay(zone).toInstant();
+    /** Workouts pre-parsed and indexed once per sync: elapsed per local date, metrics by session start date. */
+    static final class Index {
+        final Map<LocalDate,Double> elapsed=new HashMap<>();
+        final Map<String,Integer> counts=new HashMap<>(),distanceCounts=new HashMap<>(),energyCounts=new HashMap<>();
+        final Map<String,Double> distance=new HashMap<>(),energy=new HashMap<>();
+    }
+    static Index index(List<Map<String,Object>> workouts,ZoneId zone) {
+        var index=new Index();
         for(var workout:workouts){
-            Instant start=Instant.parse((String)workout.get("start_utc")),end=Instant.parse((String)workout.get("end_utc"));
-            Instant lo=start.isAfter(first)?start:first,hi=end.isBefore(last)?end:last;
-            if(hi.isAfter(lo))minutes+=Duration.between(lo,hi).toMillis()/60000d;
-            if(!date.toString().equals(workout.get("local_date")))continue;
-            count++;
-            if(workout.get("distance_km") instanceof Number n){distance+=n.doubleValue();distCount++;}
-            if(workout.get("active_kcal") instanceof Number n){energy+=n.doubleValue();energyCount++;}
+            Object startValue=workout.get("start_utc"),endValue=workout.get("end_utc");
+            if(!(startValue instanceof String s)||!(endValue instanceof String e))continue;
+            Instant start,end;
+            try{start=Instant.parse(s);end=Instant.parse(e);}catch(DateTimeException ignored){continue;}
+            if(end.isAfter(start)){
+                LocalDate first=start.atZone(zone).toLocalDate(),last=end.minusNanos(1).atZone(zone).toLocalDate();
+                for(LocalDate day=first;!day.isAfter(last);day=day.plusDays(1)){
+                    Instant dayStart=day.atStartOfDay(zone).toInstant(),dayEnd=day.plusDays(1).atStartOfDay(zone).toInstant();
+                    Instant lo=start.isAfter(dayStart)?start:dayStart,hi=end.isBefore(dayEnd)?end:dayEnd;
+                    if(hi.isAfter(lo))index.elapsed.merge(day,Duration.between(lo,hi).toMillis()/60000d,Double::sum);
+                }
+            }
+            Object local=workout.get("local_date");
+            if(!(local instanceof String key))continue;
+            index.counts.merge(key,1,Integer::sum);
+            if(workout.get("distance_km") instanceof Number n){index.distance.merge(key,n.doubleValue(),Double::sum);index.distanceCounts.merge(key,1,Integer::sum);}
+            if(workout.get("active_kcal") instanceof Number n){index.energy.merge(key,n.doubleValue(),Double::sum);index.energyCounts.merge(key,1,Integer::sum);}
         }
+        return index;
+    }
+    static void daily(Map<String,Object> day,LocalDate date,Index index) {
+        String key=date.toString();
+        int count=index.counts.getOrDefault(key,0),distCount=index.distanceCounts.getOrDefault(key,0),energyCount=index.energyCounts.getOrDefault(key,0);
+        double minutes=index.elapsed.getOrDefault(date,0d);
         day.put("workout_count",count);day.put("workout_elapsed_min",ExportTables.cell(minutes));
-        day.put("workout_distance_km",ExportTables.cell(distCount==0?null:distance));day.put("workout_distance_sessions_count",distCount);
-        day.put("workout_active_kcal",ExportTables.cell(energyCount==0?null:energy));day.put("workout_energy_sessions_count",energyCount);
+        day.put("workout_distance_km",ExportTables.cell(distCount==0?null:index.distance.getOrDefault(key,0d)));day.put("workout_distance_sessions_count",distCount);
+        day.put("workout_active_kcal",ExportTables.cell(energyCount==0?null:index.energy.getOrDefault(key,0d)));day.put("workout_energy_sessions_count",energyCount);
+    }
+    static void daily(Map<String,Object> day,LocalDate date,List<Map<String,Object>> workouts,ZoneId zone) {
+        daily(day,date,index(workouts,zone));
     }
 }

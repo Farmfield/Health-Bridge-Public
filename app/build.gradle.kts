@@ -1,6 +1,7 @@
 plugins { id("com.android.application") }
 val pairingFile = rootProject.file("pairing.local.json").takeIf { it.exists() } ?: rootProject.file("pairing.local.example.json")
 val pairing = groovy.json.JsonSlurper().parse(pairingFile) as Map<*, *>
+
 android {
     namespace = "se.farmfield.healthbridge"
     compileSdk = 35
@@ -8,9 +9,27 @@ android {
         applicationId = "se.farmfield.healthbridge.public"
         minSdk = 34
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         buildConfigField("int", "RELAY_PORT", (pairing["port"] ?: 52841).toString())
+    }
+    signingConfigs {
+        // Distributed releases are signed with a persistent repository keystore supplied by CI secrets.
+        val releaseKeystore = System.getenv("HEALTH_BRIDGE_KEYSTORE_PATH")
+        if (!releaseKeystore.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("HEALTH_BRIDGE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("HEALTH_BRIDGE_KEY_ALIAS")
+                keyPassword = System.getenv("HEALTH_BRIDGE_KEY_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
     }
     buildFeatures { buildConfig = true }
     testOptions { unitTests.isIncludeAndroidResources = true }

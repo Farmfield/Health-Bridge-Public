@@ -28,6 +28,32 @@ public class ExportTablesTest {
         assertEquals(92d,day.get("deep_min"));
         assertEquals(3d,day.get("awake_min"));
     }
+    @Test public void unstagedOvernightSessionBeatsAStagedNapAndKeepsBlankAsleepDuration(){
+        var overnight=new ExportTables.Part("sleep",ZeppSleep.SOURCE,1,Map.of("sleep_session_min",480d));
+        var nap=new ExportTables.Part("sleep",ZeppSleep.SOURCE,2,Map.of("sleep_min",30d,"sleep_session_min",35d,"awake_min",5d,"light_min",25d));
+        var day=ExportTables.daily(date,List.of(nap,overnight),Map.of(),zone,now);
+        assertEquals("",day.get("sleep_min"));
+        assertEquals(480d,day.get("sleep_session_min"));
+    }
+    @Test public void withoutZeppTheLongestSessionWinsAcrossSources(){
+        var longerEarlier=new ExportTables.Part("sleep","other.app",2,Map.of("sleep_min",420d,"sleep_session_min",430d));
+        var shorterLater=new ExportTables.Part("sleep","third.app",10,Map.of("sleep_min",60d,"sleep_session_min",65d));
+        var day=ExportTables.daily(date,List.of(shorterLater,longerEarlier),Map.of(),zone,now);
+        assertEquals(420d,day.get("sleep_min"));
+        assertEquals(430d,day.get("sleep_session_min"));
+    }
+    @Test public void zeppSleepIsStillPreferredWhenPresent(){
+        var zepp=new ExportTables.Part("sleep",ZeppSleep.SOURCE,1,Map.of("sleep_min",200d,"sleep_session_min",210d));
+        var other=new ExportTables.Part("sleep","other.app",2,Map.of("sleep_min",440d,"sleep_session_min",450d));
+        var day=ExportTables.daily(date,List.of(zepp,other),Map.of(),zone,now);
+        assertEquals(200d,day.get("sleep_min"));
+    }
+    @Test public void notesExplainProvenanceAndInferredRem(){
+        String record=ExportTables.note("Measurements","record_id");
+        assertTrue(record.contains("zepp-cloud:"));
+        String rem=ExportTables.note("Measurements","rem_min");
+        assertTrue(rem.contains("calculated")||rem.contains("estimates"));
+    }
     @Test public void exportSchemasKeepTheirExpectedWidthsAndNeverExposeHiddenHelpers(){
         assertEquals(56,ExportTables.DAILY.size());assertEquals(35,ExportTables.MEASUREMENTS.size());assertEquals(92,ExportTables.WEEKLY.size());
         assertEquals(27,WorkoutExport.HEADERS.size());

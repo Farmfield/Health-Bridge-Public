@@ -23,6 +23,10 @@ public final class ExportActivity extends Activity {
     private TextView zeppTitle, zeppStatus;
     private Button openButton;
     private boolean zeppConnected;
+    private volatile ExportDatabase.Summary cachedSummary;
+    private volatile boolean summaryLoading;
+    private long summaryLoadedAt;
+    private boolean wasUpToDate;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService tasks = Executors.newSingleThreadExecutor();
     private boolean visible, busy;
@@ -60,7 +64,7 @@ public final class ExportActivity extends Activity {
         status = BridgeUi.text(this, sync, "", 13, BridgeUi.MUTED, false);
         BridgeUi.gap(this, sync, 8);
         BridgeUi.text(this, sync,
-                "Your history is written to a spreadsheet file you choose on this phone. Nothing is uploaded to a cloud service. Keep it in Documents or Downloads so sync can always find it.",
+                "Your history is written to one spreadsheet file you choose on this phone. Health Bridge uploads nothing; the picker asks for local storage only, but avoid folders that another sync app manages. Keep the file in Documents or Downloads so sync can always find it.",
                 13, BridgeUi.MUTED, false);
         BridgeUi.gap(this, sync, 10);
         BridgeUi.primary(this, sync, "Update health file", () -> {
@@ -101,7 +105,6 @@ public final class ExportActivity extends Activity {
         button(options, "Run setup guide", () -> startActivity(new Intent(this, OnboardingActivity.class)));
         button(options, "Pause hourly sync", () -> {
             HealthExportWorker.pause(this);
-            settings.status("Hourly export paused. Update health file or Resume hourly sync to continue.");
             refresh();
         });
         button(options, "Resume hourly sync", this::resumeHourly);
@@ -112,6 +115,7 @@ public final class ExportActivity extends Activity {
                 12, BridgeUi.MUTED, false);
         BridgeUi.footer(this, layout);
         refresh();
+        requestSummary(true);
     }
 
     private Button button(LinearLayout layout, String text, Runnable action) {
@@ -127,7 +131,7 @@ public final class ExportActivity extends Activity {
             return;
         }
         settings.enabled(true);
-        settings.status("Sync queued.");
+        settings.update(ExportSettings.State.QUEUED, "Sync queued.");
         HealthExportWorker.schedule(this);
         HealthExportWorker.now(this);
         refresh();
@@ -140,8 +144,9 @@ public final class ExportActivity extends Activity {
             return;
         }
         settings.enabled(true);
-        settings.status("Hourly sync on. The next sync will update the health file.");
+        settings.update(ExportSettings.State.QUEUED, "Hourly sync on. The next sync will update the health file.");
         HealthExportWorker.schedule(this);
+        HealthExportWorker.now(this);
         refresh();
     }
 
@@ -183,11 +188,8 @@ public final class ExportActivity extends Activity {
 
     private void acceptFile(Uri uri) {
         try {
-            boolean persisted = ExportFile.accept(this, uri);
+            ExportFile.accept(this, uri);
             settings.enabled(true);
-            settings.status(persisted
-                    ? "Health file selected. Initial sync is queued."
-                    : "File chosen, but this location may not keep access after a restart. If sync asks again, choose Documents or Downloads.");
             HealthExportWorker.schedule(this);
             HealthExportWorker.now(this);
         } catch (RuntimeException error) {
@@ -201,7 +203,8 @@ public final class ExportActivity extends Activity {
         visible = true;
         if (healthAccessBefore >= 0) onHealthAccessResult();
         handler.removeCallbacks(refreshLoop);
-        handler.post(refreshLoop);
+        refresh();
+        handler.postDelayed(refreshLoop, 5000);
     }
 
     private void manageHealthAccess() {
@@ -209,17 +212,20 @@ public final class ExportActivity extends Activity {
         // Platform health permissions are runtime permissions on Android 14+. Requesting them
         // through the activity result flow opens Health Connect's permission screen. The older
         // ACTION_MANAGE_HEALTH_PERMISSIONS entry point is system-protected on some builds.
-        requestPermissions(HealthExportReader.permissions(), HEALTH);
+        requestPermissions(HealthExportReader.permissions(this), HEALTH);
     }
 
     private void onHealthAccessResult() {
         int missing = HealthExportReader.missing(this).size();
         if (missing != healthAccessBefore) {
-            settings.status(missing == 0 ? "Health Connect export access granted."
-                    : "Some export permissions are missing. Health Connect permissions lets you allow access.");
-            if (missing == 0 && settings.enabled()) {
-                HealthExportWorker.schedule(this);
-                HealthExportWorker.now(this);
+            if (missing == 0) {
+                settings.update(ExportSettings.State.QUEUED, "Health Connect export access granted.");
+                if (settings.enabled()) {
+                    HealthExportWorker.schedule(this);
+                    HealthExportWorker.now(this);
+                }
+            } else {
+                settings.update(ExportSettings.State.PERMISSION_REQUIRED, "Some export permissions are missing. Health Connect permissions lets you allow access.");
             }
         }
         healthAccessBefore = -1;
@@ -230,7 +236,7 @@ public final class ExportActivity extends Activity {
     }
 
     @Override public void onPause() { visible = false; handler.removeCallbacks(refreshLoop); super.onPause(); }
-    @Override public void onDestroy() { tasks.shutdown(); super.onDestroy(); }
+    @Override public void onDestroy() { tasks.shutdownNow(); super.onDestroy(); }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
@@ -241,7 +247,13 @@ public final class ExportActivity extends Activity {
             refresh();
             return;
         }
-        acceptFile(data.getData());
+        Uri uri = data.getData();
+        if (request == FILE_OPEN) {
+            // Replacing an existing document is destructive: confirm with the filename first.
+            ExportConfirm.confirmReplace(this, uri, () -> acceptFile(uri), this::createFile);
+            return;
+        }
+        acceptFile(uri);
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
@@ -254,17 +266,36 @@ public final class ExportActivity extends Activity {
         }
     }
 
+    /** Loads the history summary off the UI thread and caches it instead of polling the database every 5 seconds. */
+    private void requestSummary(boolean force) {
+        if (summaryLoading) return;
+        long now = System.currentTimeMillis();
+        if (!force && summaryLoadedAt > 0 && now - summaryLoadedAt < 60_000) return;
+        summaryLoading = true;
+        tasks.execute(() -> {
+            ExportDatabase.Summary loaded = null;
+            try (ExportDatabase db = new ExportDatabase(this)) { loaded = db.summary(); }
+            catch (Exception ignored) { }
+            ExportDatabase.Summary result = loaded;
+            runOnUiThread(() -> {
+                summaryLoading = false;
+                summaryLoadedAt = System.currentTimeMillis();
+                if (isDestroyed()) return;
+                if (result != null) cachedSummary = result;
+                if (visible) refresh();
+            });
+        });
+    }
+
     private void refresh() {
-        String last;
-        ExportDatabase.Summary summary = new ExportDatabase.Summary(0, 0, 0, 0);
-        try (ExportDatabase db = new ExportDatabase(this)) {
-            last = db.getMeta("last_success", "");
-            summary = db.summary();
-        }
-        if (last.isEmpty()) last = settings.lastSuccess();
-        coverage.setText(summary.days() == 0 ? "Your history starts here"
+        if (isDestroyed() || fileTitle == null) return;
+        requestSummary(false);
+        ExportDatabase.Summary summary = cachedSummary;
+        coverage.setText(summary == null ? "Ready when you are"
+                : summary.days() == 0 ? "Your history starts here"
                 : String.format(java.util.Locale.getDefault(), "%,d days \u00b7 %d weeks\n%,d measurements \u00b7 %d workouts",
                 summary.days(), summary.weeks(), summary.measurements(), summary.workouts()));
+        String last = settings.lastSuccess();
         String when = "First sync not completed";
         if (!last.isEmpty()) {
             try {
@@ -274,32 +305,38 @@ public final class ExportActivity extends Activity {
         }
         int missing = HealthExportReader.missing(this).size();
         boolean hasFile = !settings.localUri().isEmpty();
-        String state = settings.status();
-        boolean upToDate = hasFile && settings.enabled() && missing == 0 && state.startsWith("Up to date");
-        boolean trouble = state.contains("retry") || state.contains("failed") || state.contains("interrupted") || state.contains("missing")
-                || state.contains("accessible") || state.contains("moved") || state.contains("unavailable") || state.contains("write")
-                || state.contains("wrong") || state.contains("incomplete");
+        boolean enabled = settings.enabled();
+        ExportSettings.State state = settings.state();
+        boolean upToDate = hasFile && enabled && missing == 0 && state == ExportSettings.State.SUCCESS;
+        boolean trouble = hasFile && enabled && missing == 0 && (state == ExportSettings.State.FILE_UNAVAILABLE
+                || state == ExportSettings.State.FAILED || state == ExportSettings.State.RETRY_PENDING || state == ExportSettings.State.PERMISSION_REQUIRED);
         String title;
         if (!hasFile) title = "Choose a file";
-        else if (!settings.enabled()) title = "Sync paused";
+        else if (!enabled) title = "Sync paused";
         else if (missing > 0) title = "Access needed";
-        else if (upToDate) title = "Up to date";
+        else if (state == ExportSettings.State.SUCCESS) title = "Up to date";
         else if (trouble) title = "Needs attention";
+        else if (state == ExportSettings.State.QUEUED) title = "Sync queued";
+        else if (state == ExportSettings.State.READING || state == ExportSettings.State.PREPARING || state == ExportSettings.State.WRITING) title = "Syncing your history";
         else title = last.isEmpty() ? "Ready to sync" : "Syncing your history";
         stateTitle.setText(title);
         stateTitle.setTextColor(upToDate ? BridgeUi.GREEN : trouble || missing > 0 ? BridgeUi.AMBER : BridgeUi.INK);
         fileTitle.setText(hasFile ? settings.localName() : "No health file chosen");
         fileTitle.setTextColor(upToDate ? BridgeUi.GREEN : BridgeUi.INK);
-        status.setText(when + "\n" + (settings.enabled() ? "Hourly sync on" : "Hourly sync off") + "\n\n" + state);
+        status.setText(when + "\n" + (enabled ? "Hourly sync on" : "Hourly sync off") + "\n\n" + settings.status());
         openButton.setEnabled(hasFile);
         openButton.setAlpha(hasFile ? 1f : 0.38f);
         zeppConnected = new ZeppSessionStore(this).connected();
         zeppTitle.setText(zeppConnected ? "Connected" : "Not connected");
         zeppTitle.setTextColor(zeppConnected ? BridgeUi.GREEN : BridgeUi.INK);
         zeppStatus.setText(settings.zeppStatus());
+        String compatibility = HealthExportReader.compatibilityNote(this);
         accessLabel.setText("Health Connect  \u00b7  " + (missing == 0 ? "Access granted" : missing + " permissions needed")
-                + "\nHealth file  \u00b7  " + (hasFile ? settings.localName() : "not chosen") + " (" + (settings.enabled() ? "hourly sync on" : "paused") + ")"
-                + "\nZepp Cloud  \u00b7  " + (zeppConnected ? "connected" : "not connected"));
+                + "\nHealth file  \u00b7  " + (hasFile ? settings.localName() : "not chosen") + " (" + (enabled ? "hourly sync on" : "paused") + ")"
+                + "\nZepp Cloud  \u00b7  " + (zeppConnected ? "connected" : "not connected")
+                + (compatibility.isEmpty() ? "" : "\n" + compatibility));
+        if (upToDate && !wasUpToDate) requestSummary(true);
+        wasUpToDate = upToDate;
     }
 
     private void connectZepp(EditText email, EditText password, EditText country) {
@@ -351,7 +388,7 @@ public final class ExportActivity extends Activity {
                 HealthExportWorker.LOCK.lock();
                 try {
                     new ZeppSessionStore(this).clear();
-                    try (ExportDatabase db = new ExportDatabase(this)) { db.stageCloud(List.of(), Set.of()); }
+                    try (ExportDatabase db = new ExportDatabase(this)) { db.clearCloud(); }
                 } finally {
                     HealthExportWorker.LOCK.unlock();
                 }

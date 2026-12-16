@@ -25,11 +25,32 @@ final class ZeppRefresh {
         prefs.edit().remove("pending").apply();
     }
 
+    private static final int HANDLED_LIMIT = 256;
     synchronized void confirmed(String id) {
         // HTTP retries and Check save must never reopen Zepp for the same operation.
         if (prefs.getBoolean("handled_" + id, false)) return;
-        if (!prefs.edit().putBoolean("handled_" + id, true).commit()) return;
+        String order = prefs.getString("handled_order", "");
+        if (order.isEmpty()) order = id;
+        else if (!("," + order + ",").contains("," + id + ",")) order = order + "," + id;
+        if (!prefs.edit().putBoolean("handled_" + id, true).putString("handled_order", order).commit()) return;
+        pruneHandled(order);
         main.post(this::openNow);
+    }
+    /** Retires the oldest handled ids so diagnostic refreshes cannot grow preferences forever. */
+    private void pruneHandled(String order) {
+        String[] ids = order.split(",");
+        if (ids.length <= HANDLED_LIMIT) return;
+        var edit = prefs.edit();
+        var keep = new StringBuilder();
+        int drop = ids.length - HANDLED_LIMIT;
+        for (int i = 0; i < ids.length; i++) {
+            if (i < drop) edit.remove("handled_" + ids[i]);
+            else {
+                if (keep.length() > 0) keep.append(',');
+                keep.append(ids[i]);
+            }
+        }
+        edit.putString("handled_order", keep.toString()).apply();
     }
 
     private synchronized void openNow() {

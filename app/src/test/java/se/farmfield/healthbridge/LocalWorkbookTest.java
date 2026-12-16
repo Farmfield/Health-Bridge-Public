@@ -53,7 +53,7 @@ public class LocalWorkbookTest {
         cloud.value("sleep_min", 420d); cloud.value("sleep_session_min", 420d);
         cloud.value("deep_min", 90d); cloud.value("light_min", 240d); cloud.value("rem_min", 90d); cloud.value("awake_min", 0d);
         cloud.day(date).putAll(cloud.values);
-        db.stageCloud(List.of(cloud), Set.of(cloud.id));
+        db.stageCloud(List.of(cloud), Set.of(cloud.id), Set.of(), date.minusDays(7), date);
 
         db.prepareWorkoutCache();
         var workout = WorkoutExport.build(run, zone, timestamp,
@@ -180,6 +180,12 @@ public class LocalWorkbookTest {
 
     private static String col(List<String> headers, String header) {
         return XlsxWriter.columnName(headers.indexOf(header) + 1);
+    }
+
+    @Test public void streamingWorkbookStopsCooperativelyWhenCancelled() throws Exception {
+        seed();
+        var out = new java.io.ByteArrayOutputStream();
+        assertThrows(InterruptedException.class, () -> LocalWorkbook.write(db, zone, timestamp, out, () -> true));
     }
 
     @Test public void rewritingFromTheSameDatabaseIsIdempotent() throws Exception {

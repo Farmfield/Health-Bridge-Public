@@ -19,6 +19,7 @@ public final class MealService extends Service {
     private final String instance = UUID.randomUUID().toString();
     private final long startedAt = System.currentTimeMillis();
     private volatile boolean stopping;
+    private volatile boolean portConflict;
     private volatile long lastContactAt;
     private String notificationText;
     private String pairingToken;
@@ -42,6 +43,7 @@ public final class MealService extends Service {
             catch (java.time.DateTimeException ignored) { }
             detail += "\nHealth file: " + export.status() + (last.isEmpty() ? "\nNo completed export yet." : when);
         }
+        if (portConflict) detail += "\nRelay port " + BuildConfig.RELAY_PORT + " is in use. Stop the other relay (for example another Health Bridge edition) or restart the watch connection.";
         return new Notification.Builder(this, "bridge").setSmallIcon(R.drawable.ic_bridge_notification)
             .setColor(BridgeUi.ORANGE)
             .setContentTitle(text).setContentText(detail).setStyle(new Notification.BigTextStyle().bigText(detail))
@@ -54,11 +56,20 @@ public final class MealService extends Service {
     }
     private void restartReceiver() throws Exception {
         if (server != null) server.stop();
+        server = null;
         if (stopping) throw new IllegalStateException("Stopped");
-        server = new NanoHTTPD("127.0.0.1", BuildConfig.RELAY_PORT) {
+        var candidate = new NanoHTTPD("127.0.0.1", BuildConfig.RELAY_PORT) {
             public Response serve(IHTTPSession session) { return handle(session); }
         };
-        server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false);
+        try {
+            candidate.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false);
+        } catch (java.io.IOException error) {
+            // The loopback port is held by another relay, e.g. the private Health Bridge edition.
+            portConflict = true;
+            throw error;
+        }
+        server = candidate;
+        portConflict = false;
     }
     private void checkReceiver() {
         if (stopping) return;
@@ -68,8 +79,8 @@ public final class MealService extends Service {
             public void restart() throws Exception { restartReceiver(); }
         });
         if (stopping) return;
-        String text = !listening ? "Health Bridge · Reconnecting…" :
-            !store.allowed(HealthStore.READ) || !store.allowed(HealthStore.WRITE) ? "Health Bridge · Access needed" : "Health Bridge · Running";
+        String text = !listening ? (portConflict ? "Health Bridge \u2014 Port " + BuildConfig.RELAY_PORT + " in use" : "Health Bridge \u2014 Reconnecting.") :
+            !store.allowed(HealthStore.READ) || !store.allowed(HealthStore.WRITE) ? "Health Bridge \u2014 Access needed" : "Health Bridge \u2014 Running";
         ExportSettings export = new ExportSettings(this);
         String key = text + ":" + lastContactAt + ":" + export.enabled() + ":" + export.status() + ":" + export.lastSuccess();
         if (!key.equals(notificationText)) {

@@ -107,22 +107,24 @@ public class OnboardingTest {
         assertNotNull(find(root, "Skip Zepp for now"));
         assertNotNull(find(root, "No file chosen yet"));
         assertNotNull(find(root, "Finish for now"));
-        assertEquals(21, HealthExportReader.missing(app).size());
-        assertNotNull(find(root, "21 permissions needed"));
+        int required = HealthExportReader.permissions(app).length;
+        assertEquals(required, HealthExportReader.missing(app).size());
+        assertTrue(required >= 19);
+        assertNotNull(find(root, required + " permissions needed"));
 
         // Platform health permissions are runtime permissions on Android 14+, so the button
-        // requests all export permissions through the activity permission flow.
+        // requests all export permissions available on this device through the permission flow.
         click(root, "Allow Health Connect access");
         var request = shadowOf(activity).getLastRequestedPermission();
         assertNotNull("Health access button must request the export permissions", request);
-        assertArrayEquals(HealthExportReader.permissions(), request.requestedPermissions);
+        assertArrayEquals(HealthExportReader.permissions(app), request.requestedPermissions);
         assertEquals(303, request.requestCode);
 
         // Granting access updates the live status on resume.
-        shadowOf(app).grantPermissions(HealthExportReader.permissions());
+        shadowOf(app).grantPermissions(HealthExportReader.permissions(app));
         controller.pause().resume();
         assertNotNull(find(root, "Access granted"));
-        assertNull(find(root, "21 permissions needed"));
+        assertNull(find(root, required + " permissions needed"));
 
         // Creating the local file opens ACTION_CREATE_DOCUMENT with the spreadsheet MIME and default name.
         click(root, "Create health file");
@@ -135,7 +137,7 @@ public class OnboardingTest {
     }
 
     @Test public void choosingAFileUpdatesStatusAndUnlocksFinishSetup() {
-        shadowOf(app).grantPermissions(HealthExportReader.permissions());
+        shadowOf(app).grantPermissions(HealthExportReader.permissions(app));
         new ExportSettings(app).setLocalFile("content://docs/document/health", "Health Bridge.xlsx");
         ActivityController<OnboardingActivity> controller = Robolectric.buildActivity(OnboardingActivity.class).setup();
         View root = controller.get().findViewById(android.R.id.content);

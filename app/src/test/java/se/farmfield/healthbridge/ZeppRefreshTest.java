@@ -35,6 +35,15 @@ public class ZeppRefreshTest {
             .addCategory(Intent.CATEGORY_LAUNCHER).setPackage(ZeppRefresh.PACKAGE),resolve);
         refresh=new ZeppRefresh(app);
     }
+    @Test public void handledIdsAreBoundedSoDiagnosticRefreshesCannotGrowPreferencesForever() {
+        for(int i=0;i<300;i++)refresh.confirmed("diag-"+i);
+        var prefs=app.getSharedPreferences("zepp_refresh",0);
+        assertTrue(prefs.getBoolean("handled_diag-299",false));
+        assertFalse("Oldest handled ids are retired",prefs.getBoolean("handled_diag-0",false));
+        int count=0;
+        for(String key:prefs.getAll().keySet())if(key.startsWith("handled_")&&!key.equals("handled_order"))count++;
+        assertTrue("Handled id journal stays bounded",count<=256);
+    }
     @Test public void opensOnceAndNeverSendsHomeEvenAfterRetriesAndTimePasses() {
         refresh.confirmed("meal-a"); shadowOf(Looper.getMainLooper()).idle();
         Intent launch=shadowOf(app).getNextStartedActivity();
