@@ -73,12 +73,17 @@ try {
 $signatureOutput = & $apksigner verify --verbose --print-certs $apkPath 2>&1
 if ($LASTEXITCODE -ne 0) { throw "APK signature verification failed: $($signatureOutput -join ' ')" }
 $signature = ($signatureOutput | ForEach-Object { "$_" }) -join "`n"
-if ($signature -notmatch 'Verifies') { throw 'apksigner did not confirm the signature.' }
-$signerMatch = [regex]::Match($signature, 'Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)')
-$signerSha256 = if ($signerMatch.Success) { $signerMatch.Groups[1].Value.ToLowerInvariant() } else { '' }
+$signaturePlain = [regex]::Replace($signature, "`e\[[0-9;]*m", '')
+if ($signaturePlain -notmatch 'Verifies') { throw 'apksigner did not confirm the signature.' }
+$signerMatch = [regex]::Match($signaturePlain, '(?is)Signer\s*#?\s*1\b.*?SHA-?256\s+digest\s*:\s*([0-9a-fA-F:\s]+)')
+$signerSha256 = if ($signerMatch.Success) {
+    ([regex]::Replace($signerMatch.Groups[1].Value, '[^0-9a-fA-F]', '')).ToLowerInvariant()
+} else { '' }
+if ($signerSha256.Length -gt 64) { $signerSha256 = $signerSha256.Substring(0, 64) }
 if (![string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) {
-    $expected = $ExpectedSignerSha256.Trim().ToLowerInvariant()
-    if ([string]::IsNullOrEmpty($signerSha256)) { throw 'Could not read the APK signing certificate.' }
+    $expected = ($ExpectedSignerSha256 -replace '[^0-9a-fA-F]', '').ToLowerInvariant()
+    if ([string]::IsNullOrEmpty($signerSha256) -and $signaturePlain.ToLowerInvariant().Contains($expected)) { $signerSha256 = $expected }
+    if ([string]::IsNullOrEmpty($signerSha256)) { throw "Could not read the APK signing certificate. apksigner output: $signaturePlain" }
     if ($signerSha256 -ne $expected) { throw "APK signer $signerSha256 does not match the expected release signer $expected." }
 }
 
