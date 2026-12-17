@@ -115,20 +115,32 @@ final class ExportSettings {
                 .apply();
     }
 
-    /** Requests made while a sync is running set this flag so the active worker runs once more. */
-    boolean resyncPending() {
-        synchronized (prefs) { return prefs.getBoolean("resync_pending", false); }
-    }
-
-    void setResyncPending(boolean pending) {
-        synchronized (prefs) { prefs.edit().putBoolean("resync_pending", pending).apply(); }
-    }
-
-    boolean takeResyncPending() {
+    /**
+     * Monotonic request counter: every manual/foreground sync request increments it. A worker
+     * snapshots the counter before a pass and records the handled generation, so requests made
+     * while work is running are never consumed and discarded.
+     */
+    long requestSync() {
         synchronized (prefs) {
-            boolean pending = prefs.getBoolean("resync_pending", false);
-            if (pending) prefs.edit().putBoolean("resync_pending", false).apply();
-            return pending;
+            long next = prefs.getLong("sync_request_generation", 0L) + 1;
+            prefs.edit().putLong("sync_request_generation", next).apply();
+            return next;
+        }
+    }
+
+    long requestSyncGeneration() {
+        synchronized (prefs) { return prefs.getLong("sync_request_generation", 0L); }
+    }
+
+    long handledGeneration() {
+        synchronized (prefs) { return prefs.getLong("sync_handled_generation", 0L); }
+    }
+
+    void handledGeneration(long generation) {
+        synchronized (prefs) {
+            if (generation > prefs.getLong("sync_handled_generation", 0L)) {
+                prefs.edit().putLong("sync_handled_generation", generation).apply();
+            }
         }
     }
 

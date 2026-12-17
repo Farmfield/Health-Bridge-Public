@@ -27,26 +27,90 @@ public class ExportDatabaseTest {
         db.stagePage(List.of(food("test",95),food("real",1338)),List.of(),"p1","delta",null,null);db.commitExport("before");
         db.stagePage(List.of(food("real",1400)),List.of("test"),"p2","delta",null,null);
         assertNull(db.record("test"));assertEquals(1400d,db.record("real").values.get("kcal"),0);
-        assertTrue(db.dirtyDates().contains(date));assertEquals(Set.of("test","real"),db.dirtyMeasurements());assertEquals("p1",db.getMeta("committed_token",""));
+        assertTrue(db.dirtyDates().contains(date));assertEquals("p1",db.getMeta("committed_token",""));
     }
     @Test public void localCommitClearsDirtyMarkersAndPendingTimestampAndSurvivesAReopen() throws Exception {
         db.stagePage(List.of(food("meal",620)),List.of(),"pending-2","delta",null,null);
         db.dirtyDate(date.plusDays(1));db.prepared(date);db.meta("pending_export_time","2026-11-30T12:00:00Z");
         db.close();db=new ExportDatabase(RuntimeEnvironment.getApplication());
         db.commitExport("2026-11-30T12:05:00Z");
-        assertTrue(db.dirtyDates().isEmpty());assertTrue(db.dirtyMeasurements().isEmpty());assertTrue(db.unpreparedDates().isEmpty());
+        assertTrue(db.dirtyDates().isEmpty());assertTrue(db.unpreparedDates().isEmpty());
         assertEquals("",db.getMeta("pending_export_time",""));assertEquals("pending-2",db.getMeta("committed_token",""));
         db.close();db=new ExportDatabase(RuntimeEnvironment.getApplication());
         assertEquals("2026-11-30T12:05:00Z",db.getMeta("last_success",""));assertNotNull(db.record("meal"));
     }
-    @Test public void reopeningCreatesTheTypeIndexWithoutChangingSchemaVersion(){
+    @Test public void versionTwoSchemaHasTheTypeIndexAndNoObsoleteTables(){
+        assertEquals(2,db.getWritableDatabase().getVersion());
         try(Cursor c=db.getReadableDatabase().rawQuery("SELECT name FROM sqlite_master WHERE type='index' AND name='records_type_start'",null)){
-            assertTrue("Summary/type index must exist on existing and new databases",c.moveToFirst());
+            assertTrue("Summary/type index must exist on new databases",c.moveToFirst());
+        }
+        try(Cursor c=db.getReadableDatabase().rawQuery("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('dirty_measurements','row_index','uploaded_rows')",null)){
+            assertFalse("Obsolete upload bookkeeping tables must not be created",c.moveToFirst());
         }
         db.close();db=new ExportDatabase(RuntimeEnvironment.getApplication());
         try(Cursor c=db.getReadableDatabase().rawQuery("SELECT name FROM sqlite_master WHERE type='index' AND name='records_type_start'",null)){
             assertTrue(c.moveToFirst());
         }
+    }
+    @Test public void versionOneDatabaseMigratesToVersionTwoPreservingDataAndWorkoutCaches() throws Exception {
+        var app=RuntimeEnvironment.getApplication();
+        db.close();
+        app.deleteDatabase("health-export.db");
+        java.io.File path=app.getDatabasePath("health-export.db");
+        if(path.getParentFile()!=null)path.getParentFile().mkdirs();
+        var old=android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(path,null);
+        old.execSQL("CREATE TABLE meta (key TEXT PRIMARY KEY,value TEXT NOT NULL)");
+        old.execSQL("CREATE TABLE records (id TEXT PRIMARY KEY,type TEXT,source TEXT,start_ms INTEGER,json TEXT,generation TEXT)");
+        old.execSQL("CREATE TABLE parts (id TEXT,date TEXT,type TEXT,source TEXT,start_ms INTEGER,json TEXT,PRIMARY KEY(id,date))");
+        old.execSQL("CREATE INDEX parts_by_date ON parts(date)");
+        old.execSQL("CREATE TABLE dirty_dates (date TEXT PRIMARY KEY,prepared INTEGER DEFAULT 0)");
+        old.execSQL("CREATE TABLE dirty_measurements (id TEXT PRIMARY KEY)");
+        old.execSQL("CREATE TABLE daily (date TEXT PRIMARY KEY,json TEXT)");
+        old.execSQL("CREATE TABLE row_index (tab TEXT,key TEXT,row_number INTEGER,PRIMARY KEY(tab,key))");
+        old.execSQL("CREATE TABLE uploaded_rows (tab TEXT,row_number INTEGER,fingerprint TEXT,PRIMARY KEY(tab,row_number))");
+        var meal=food("meal",620);
+        old.execSQL("INSERT INTO records VALUES(?,?,?,?,?,?)",new Object[]{"meal","nutrition","source",meal.start.toEpochMilli(),meal.json().toString(),"delta"});
+        old.execSQL("INSERT INTO parts VALUES(?,?,?,?,?,?)",new Object[]{"meal",date.toString(),"nutrition","source",meal.start.toEpochMilli(),new org.json.JSONObject(Map.of("kcal_in",620d)).toString()});
+        old.execSQL("INSERT INTO dirty_dates(date,prepared) VALUES(?,1)",new Object[]{date.toString()});
+        old.execSQL("INSERT INTO dirty_measurements VALUES('meal')");
+        old.execSQL("INSERT INTO daily VALUES(?,?)",new Object[]{date.toString(),"{\"date\":\"2026-11-30\",\"kcal_in\":620}"});
+        old.execSQL("INSERT INTO row_index VALUES('Daily','2026-11-30',2)");
+        old.execSQL("INSERT INTO uploaded_rows VALUES('Daily',2,'fp')");
+        old.execSQL("INSERT INTO meta VALUES('pending_token','tok')");
+        old.execSQL("INSERT INTO meta VALUES('committed_token','old')");
+        old.execSQL("INSERT INTO meta VALUES('workout:run','{\"record_id\":\"run\"}')");
+        old.execSQL("INSERT INTO meta VALUES('reconcile_generation','legacy')");
+        old.setVersion(1);
+        old.close();
+        db=new ExportDatabase(app);
+        var migrated=db.getWritableDatabase();
+        assertEquals(2,migrated.getVersion());
+        assertNotNull(db.record("meal"));
+        assertEquals(620d,((Number)db.daily(date).get("kcal_in")).doubleValue(),0);
+        assertEquals("tok",db.getMeta("pending_token",""));
+        assertEquals("old",db.getMeta("committed_token",""));
+        assertEquals("{\"record_id\":\"run\"}",db.getMeta("workout:run",""));
+        assertEquals("",db.getMeta("reconcile_generation",""));
+        assertEquals(1,db.parts(date).size());
+        try(Cursor c=migrated.rawQuery("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('dirty_measurements','row_index','uploaded_rows')",null)){
+            assertFalse("Obsolete tables are dropped by the v2 migration",c.moveToFirst());
+        }
+        try(Cursor c=migrated.rawQuery("SELECT name FROM sqlite_master WHERE type='index' AND name='records_type_start'",null)){
+            assertTrue("Type index is created by the v2 migration",c.moveToFirst());
+        }
+    }
+    @Test public void healthConnectSleepRetiresMatchingCloudRecordsOutsideTheFetchWindow() throws Exception {
+        LocalDate old=LocalDate.of(2026,10,1);
+        Instant start=Instant.parse("2026-09-30T23:00:00Z"),end=Instant.parse("2026-10-01T06:00:00Z");
+        var cloud=new ExportRecord(ZeppSleep.ID_PREFIX+old,"sleep",ZeppSleep.SOURCE,start,end);
+        cloud.value("sleep_min",420d);cloud.day(old).put("sleep_min",420d);
+        db.stageCloud(List.of(cloud),Set.of(cloud.id),Set.of(),old.minusDays(7),old);
+        assertNotNull(db.record(cloud.id));
+        var delivered=new ExportRecord("hc-old","sleep",ZeppSleep.SOURCE,start,end);
+        delivered.value("sleep_min",420d);delivered.day(old).put("sleep_min",420d);
+        db.stagePage(List.of(delivered),List.of(),"t","delta",null,null);
+        assertNull("Cloud copy is retired regardless of age once Health Connect delivers it",db.record(cloud.id));
+        assertNotNull(db.record("hc-old"));
     }
     @Test public void measurementsExcludeActivityTypesAndSummaryCountsPreparedHistory() throws Exception {
         db.stagePage(List.of(food("meal",620)),List.of(),"p1","delta",null,null);db.commitExport("t");

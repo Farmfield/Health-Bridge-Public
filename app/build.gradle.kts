@@ -9,8 +9,8 @@ android {
         applicationId = "se.farmfield.healthbridge.public"
         minSdk = 34
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
         buildConfigField("int", "RELAY_PORT", (pairing["port"] ?: 52841).toString())
     }
     signingConfigs {

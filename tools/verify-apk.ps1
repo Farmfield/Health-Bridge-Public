@@ -1,7 +1,8 @@
 param(
     [string]$Apk = "app/build/outputs/apk/debug/app-debug.apk",
     [string]$Package = "se.farmfield.healthbridge.public",
-    [string]$ExpectedSignerSha256 = ""
+    [string]$ExpectedSignerSha256 = "",
+    [switch]$RequireExpectedSigner
 )
 $ErrorActionPreference = 'Stop'
 $isWindowsHost = ($env:OS -eq 'Windows_NT')
@@ -80,8 +81,12 @@ $signerSha256 = if ($signerMatch.Success) {
     ([regex]::Replace($signerMatch.Groups[1].Value, '[^0-9a-fA-F]', '')).ToLowerInvariant()
 } else { '' }
 if ($signerSha256.Length -gt 64) { $signerSha256 = $signerSha256.Substring(0, 64) }
+if ($RequireExpectedSigner -and [string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) {
+    throw 'Expected signer SHA-256 is required for release verification.'
+}
 if (![string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) {
-    $expected = ($ExpectedSignerSha256 -replace '[^0-9a-fA-F]', '').ToLowerInvariant()
+    $expected = ($ExpectedSignerSha256.Trim() -replace '[:\s]', '').ToLowerInvariant()
+    if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'Expected signer SHA-256 must be exactly 64 hexadecimal characters.' }
     if ([string]::IsNullOrEmpty($signerSha256) -and $signaturePlain.ToLowerInvariant().Contains($expected)) { $signerSha256 = $expected }
     if ([string]::IsNullOrEmpty($signerSha256)) { throw "Could not read the APK signing certificate. apksigner output: $signaturePlain" }
     if ($signerSha256 -ne $expected) { throw "APK signer $signerSha256 does not match the expected release signer $expected." }
@@ -99,5 +104,5 @@ if (![string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) {
     SHA256 = (Get-FileHash -LiteralPath $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
     SignatureVerified = $true
     SignerSha256 = $signerSha256
-    ExpectedSignerMatched = if ([string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) { $null } else { $true }
+    ExpectedSignerMatched = if ($RequireExpectedSigner -or ![string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) { $true } else { $null }
 } | ConvertTo-Json

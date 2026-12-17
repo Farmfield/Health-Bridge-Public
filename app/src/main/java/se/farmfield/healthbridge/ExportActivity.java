@@ -29,7 +29,7 @@ public final class ExportActivity extends Activity {
     private boolean wasUpToDate;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService tasks = Executors.newSingleThreadExecutor();
-    private boolean visible, busy;
+    private boolean visible, busy, syncResumed;
     private int healthAccessBefore = -1;
     private final Runnable refreshLoop = new Runnable() {
         public void run() {
@@ -187,20 +187,34 @@ public final class ExportActivity extends Activity {
     }
 
     private void acceptFile(Uri uri) {
-        try {
-            ExportFile.accept(this, uri);
-            settings.enabled(true);
-            HealthExportWorker.schedule(this);
-            HealthExportWorker.now(this);
-        } catch (RuntimeException error) {
-            settings.status(error.getMessage() == null ? "That file could not be used. Choose another location." : error.getMessage());
-        }
-        refresh();
+        // Destination replacement coordinates with the worker's final write/ack phase, so it
+        // must never block the UI thread.
+        tasks.execute(() -> {
+            String failure = null;
+            try {
+                ExportFile.accept(this, uri);
+            } catch (RuntimeException error) {
+                failure = error.getMessage() == null ? "That file could not be used. Choose another location." : error.getMessage();
+            }
+            String error = failure;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                if (error != null) {
+                    settings.status(error);
+                } else {
+                    settings.enabled(true);
+                    HealthExportWorker.schedule(this);
+                    HealthExportWorker.now(this);
+                }
+                refresh();
+            });
+        });
     }
 
     @Override public void onResume() {
         super.onResume();
         visible = true;
+        if (!syncResumed) { syncResumed = true; ForegroundSync.onResume(this); }
         if (healthAccessBefore >= 0) onHealthAccessResult();
         handler.removeCallbacks(refreshLoop);
         refresh();
@@ -235,7 +249,12 @@ public final class ExportActivity extends Activity {
         startActivity(new Intent(this, NutritionHistoryActivity.class));
     }
 
-    @Override public void onPause() { visible = false; handler.removeCallbacks(refreshLoop); super.onPause(); }
+    @Override public void onPause() {
+        visible = false;
+        handler.removeCallbacks(refreshLoop);
+        if (syncResumed) { syncResumed = false; ForegroundSync.onPause(this); }
+        super.onPause();
+    }
     @Override public void onDestroy() { tasks.shutdownNow(); super.onDestroy(); }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {

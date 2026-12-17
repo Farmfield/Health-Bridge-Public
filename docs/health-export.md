@@ -16,18 +16,21 @@ export from the private build is intentionally absent.
    No app can prevent a local folder from being synchronized by another app;
    avoid choosing a folder that another sync app manages.
 3. **Use an existing file** picks an existing `.xlsx` file. Because sync
-   replaces the whole document, the app first shows a confirmation dialog with
-   the real filename and a warning that all sheets and contents will be
-   replaced. It detects a previous Health Bridge workbook and describes it as
-   such, and offers **Create new file** as the safe alternative. Nothing is
-   accepted until you confirm.
-4. Accepting a file calls `takePersistableUriPermission` for read and write
-   access and verifies both persisted grants without opening the document for
-   writing. The URI is stored in the `health_export` preferences (`local_uri`,
-   `local_name`, plus a destination revision counter). When you replace the
-   file, the previous URI permission is released and the previous destination's
-   `last_success` timestamp is cleared. Read-only or non-persistable locations
-   are rejected before touching the document.
+   replaces the whole document, the app inspects it on a background thread
+   (stopping at the first identifying entry: the core creator or workbook sheet
+   list) and then shows a confirmation dialog with the real filename and a
+   warning that all sheets and contents will be replaced. It detects a previous
+   Health Bridge workbook and describes it as such, and offers **Create new
+   file** as the safe alternative. Nothing is accepted until you confirm.
+4. Accepting a file runs off the UI thread: it calls
+   `takePersistableUriPermission` for read and write access, verifies both
+   persisted grants without opening the document for writing, and updates the
+   `health_export` preferences (`local_uri`, `local_name`, destination revision
+   counter) while holding the same destination lock the worker uses for its
+   final write and acknowledgement. When you replace the file, the previous URI
+   permission is released and the previous destination's `last_success`
+   timestamp is cleared. Read-only or non-persistable locations are rejected
+   before touching the document.
 5. A health file being chosen is what enables export. **Update health file**
    runs a sync immediately; **Pause hourly sync** stops the periodic worker
    while keeping the file selected, and **Resume hourly sync** (or Update)
@@ -63,11 +66,22 @@ bytes.
 
 ## Sync pipeline
 
-`HealthExportWorker` runs serialized under a static lock. A manual request made
-while a sync is running sets a persisted `resync_pending` flag; the active
-worker consumes it and runs a follow-up pass (up to three consecutive passes)
-instead of dropping the request. A new file selection also increments the
+`HealthExportWorker` runs serialized under a static lock. Sync requests carry a
+monotonic persisted generation counter: a pass snapshots the generation it
+covers and records it as handled only after acquiring the serialization lock,
+so requests made while work is running are never consumed and lost. A pass that
+finishes after a newer request was made runs another pass within the same
+overall deadline (up to three consecutive passes); when the pass limit or
+budget is reached, a follow-up WorkManager item is enqueued
+(`APPEND_OR_REPLACE`, with already-handled generations skipped) or
+`ForegroundSync` is flagged to run again. A new file selection increments the
 destination revision and requests a resync.
+
+One monotonic overall budget (nine minutes, including all passes) governs a
+worker or foreground execution. Processing passes see the budget minus a
+fixed one-minute reserve for the final SAF copy, so consecutive passes cannot
+restart the clock and additional passes are deferred when remaining time is
+insufficient.
 
 1. **Health Connect collect** (`HealthExportReader.collect`): initial resumable
    scan of the available history plus changelog deltas. Records are normalized
@@ -78,9 +92,12 @@ destination revision and requests a resync.
      `READ_HEALTH_DATA_HISTORY` (Android U extension 13 / newer Health Connect
      modules). On older Android 14 builds that permission does not exist, so it
      is not requested and the initial window is the accessible 30 days.
-     `READ_HEALTH_DATA_IN_BACKGROUND` is likewise requested only when defined;
-     without it, a background read denied by Health Connect is reported as a
-     limitation and the file refreshes while Health Bridge is open.
+     `READ_HEALTH_DATA_IN_BACKGROUND` is likewise requested only when defined.
+     On devices without background-read support, hourly WorkManager reads are
+     not scheduled (existing periodic work is cancelled) and `ForegroundSync`
+     runs the same serialized export on a background thread only while an
+     activity is resumed; leaving the app stops work before any destructive
+     replacement starts and the next resume continues.
 2. **Zepp Cloud** (when a session is connected): fetches the last 7 days of
    nightly sleep. This step runs during scheduled hourly syncs (a recurring
    background request to Zepp while connected) and even while hourly export is
@@ -91,9 +108,11 @@ destination revision and requests a resync.
    survive full Health Connect rescans. Nights older than the requested window
    are preserved, and nights inside the window omitted by a partial response
    are kept until Health Connect delivers the matching Zepp session or you
-   explicitly disconnect Zepp Cloud. Empty/unreadable responses keep existing
-   nights. Offline failures keep existing nights and are retried on the next
-   sync.
+   explicitly disconnect Zepp Cloud. When Health Connect stages any Zepp sleep
+   record, matching cloud copies are retired regardless of age, so historical
+   duplicates do not persist once they leave the fetch window. Empty/unreadable
+   responses keep existing nights. Offline failures keep existing nights and
+   are retried on the next sync.
 3. **Prepare workout cache** (`workout:<session id>` meta rows) using
    contained distance/active-energy spans and in-session heart-rate samples.
    Cached rows keep their values between syncs; only `last_synced_at` is
@@ -108,21 +127,24 @@ destination revision and requests a resync.
    `sleep_selection_schema` migrations mark all known dates dirty once.
 5. **Build and validate the workbook** in an app-private temporary file
    (`LocalWorkbook.write` → `XlsxWriter.write`): database cursors stream rows
-   directly into each ZIP entry, keeping peak memory bounded. The sync's
-   eight-minute budget and pause/destination-change checks are evaluated while
-   rows are produced. The finished ZIP is verified to contain the workbook,
-   styles and all five worksheets.
-6. **Write the SAF document** (`ExportFile.writeFile`): persisted write
-   permission is checked, then the document is opened with mode `"wt"` and the
-   validated temp file is streamed into it. The temp file is deleted.
-7. **Acknowledge** only after the write succeeds and only if the destination URI
-   and revision are still current: `commitExport` moves the pending Health
-   Connect token to committed, clears dirty markers and the pending batch
-   timestamp, and records database `last_success`. Preferences record the
-   destination's `last_success` and explicit sync state only if that destination
-   is still selected. If the file changed mid-sync, the old run writes nothing
-   confirmed to the new destination, another pass is queued, and the new file
-   starts without the previous file's success timestamp.
+   directly into each ZIP entry, keeping peak memory bounded. The remaining
+   overall budget, pause and destination-change checks are evaluated while rows
+   are produced. The finished ZIP is verified to contain the workbook, styles
+   and all five worksheets. Abandoned `health-export-*.xlsx` temp files from a
+   previously killed process are removed at the start of the serialized pass.
+6. **Write and acknowledge atomically with respect to destination replacement:**
+   under the shared destination lock, the current destination revision is
+   rechecked, then `ExportFile.writeFile` checks persisted write permission,
+   opens the document with mode `"wt"`, and streams the validated temp file
+   into it. The Health Connect cursor is committed (`commitExport` moves the
+   pending token to committed, clears dirty markers and the pending batch
+   timestamp, records database `last_success`) and the destination's
+   `last_success` preference and `SUCCESS` state are written before releasing
+   the lock. Once the final copy starts it is allowed to finish (a completed
+   replacement is always acknowledged); file acceptance waits on the same lock
+   off the UI thread, so it cannot release the old permission mid-write or
+   inherit the old success timestamp. If the destination changed before this
+   phase, the old run aborts without writing and another pass is queued.
 
 Each sync is a full rewrite of the workbook from the local database, so
 repeated syncs are idempotent and deleted records disappear from the file.
@@ -192,21 +214,22 @@ so the status UI does not depend on matching English message text.
 
 ## Local database schema
 
-`health-export.db` (SQLite, version 1) keeps its original tables:
+`health-export.db` is SQLite schema **version 2**:
 
 - `meta` — cursors, timezone, schema flags, workout cache (`workout:<id>`).
 - `records` — normalized source records as JSON with stable Health Connect ids.
 - `parts` — per-record, per-date contribution buckets.
-- `dirty_dates`, `dirty_measurements` — pending recalculation markers.
+- `dirty_dates` — pending daily recalculation markers.
 - `daily` — prepared daily rows (including hidden helper keys for weekly math).
-- `row_index`, `uploaded_rows` — retained for schema stability only; unused by
-  the local writer.
+- Index `records_type_start (type, start_ms)` and `parts_by_date (date)`.
 
-`onOpen` adds `records_type_start (type, start_ms)` with `CREATE INDEX IF NOT
-EXISTS`, which is backward-compatible with existing version-1 databases and
-speeds up type counts and summary queries. Any future schema version change
-must add sequential, transactional migrations in `onUpgrade` without dropping
-data.
+Version 2 removes the Sheets-era upload bookkeeping (`dirty_measurements`,
+`row_index`, `uploaded_rows`) and legacy reconciliation metadata. The
+transactional `onUpgrade` migration from version 1 preserves normalized
+records, parts, daily rows, pending/committed sync tokens, workout caches and
+the timezone, drops obsolete tables/keys, and creates the type index. Fresh
+installs create only the version-2 schema. Future schema versions must add
+further sequential migrations in `onUpgrade` without dropping data.
 
 ## Privacy and security
 
@@ -224,7 +247,9 @@ data.
   device's Health Connect module defines them; older Android 14 builds are told
   about the 30-day/foreground limitation instead of being left in a permission
   loop.
-- Release APKs from 1.0.1 onward are signed with a persistent maintainer key
-  whose certificate fingerprint is verified by the release workflow. Data never
-  leaves the phone except for user-enabled Zepp Cloud and optional ChatGPT
-  requests.
+- Release APKs from 1.0.1 onward are signed with a persistent maintainer key.
+  The release workflow fails if any signing secret is missing or malformed and
+  runs the verifier with a mandatory expected 64-hex certificate fingerprint,
+  so publication is impossible without matching the configured signer. Data
+  never leaves the phone except for user-enabled Zepp Cloud and optional
+  ChatGPT requests.

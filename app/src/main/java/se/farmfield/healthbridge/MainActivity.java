@@ -20,13 +20,13 @@ public final class MainActivity extends Activity {
     private TextView bridgeStatus;
     private TextView bridgeDetail;
     private TextView cloudStatus;
-    private TextView mealBadge, burnBadge, bridgeContact, pairingTokenText;
+    private TextView mealBadge, burnBadge, bridgeContact, pairingTokenText, pairingNote;
     private int currentTab;
     private int quickAddCategory;
     private ChatGptSettings chatGpt;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService checks = Executors.newSingleThreadExecutor();
-    private boolean visible, checking;
+    private boolean visible, checking, syncResumed;
     private final Runnable monitor = new Runnable() {
         public void run() { if (!visible) return; checkBridge(); refreshCloud(); handler.postDelayed(this, 5000); }
     };
@@ -55,6 +55,7 @@ public final class MainActivity extends Activity {
         mealBadge = null;
         burnBadge = null;
         pairingTokenText = null;
+        pairingNote = null;
         status = null;
 
         LinearLayout column = BridgeUi.screen(this, TABS, TAB_ICONS, 0, this::onTabSelected);
@@ -94,6 +95,7 @@ public final class MainActivity extends Activity {
         mealBadge = null;
         burnBadge = null;
         pairingTokenText = null;
+        pairingNote = null;
         status = null;
 
         LinearLayout column = BridgeUi.screen(this, TABS, TAB_ICONS, 1, this::onTabSelected);
@@ -130,6 +132,7 @@ public final class MainActivity extends Activity {
         bridgeDetail = null;
         bridgeContact = null;
         pairingTokenText = null;
+        pairingNote = null;
 
         LinearLayout column = BridgeUi.screen(this, TABS, TAB_ICONS, 2, this::onTabSelected);
         BridgeUi.header(this, column, "Settings", "Access and recovery.", null, null);
@@ -167,9 +170,7 @@ public final class MainActivity extends Activity {
         pairingTokenText.setTypeface(android.graphics.Typeface.MONOSPACE);
         pairingTokenText.setTextIsSelectable(true);
         BridgeUi.gap(this, pairing, 8);
-        BridgeUi.text(this, pairing,
-                "Local port " + BuildConfig.RELAY_PORT + ". The token is generated on this phone and is never built into the app. The relay only listens on loopback.",
-                12, BridgeUi.MUTED, false);
+        pairingNote = BridgeUi.text(this, pairing, "", 12, BridgeUi.MUTED, false);
         BridgeUi.gap(this, pairing, 10);
         BridgeUi.primary(this, pairing, "Copy pairing token", this::copyPairingToken);
         BridgeUi.secondary(this, pairing, "Generate new token", this::confirmNewPairingToken);
@@ -181,11 +182,16 @@ public final class MainActivity extends Activity {
 
     @Override public void onResume() {
         super.onResume(); visible = true; chatGpt.connection.setForeground(true); refresh();
+        if (!syncResumed) { syncResumed = true; ForegroundSync.onResume(this); }
         BridgeStartup.start(this);
         HealthExportWorker.schedule(this);
         handler.removeCallbacks(monitor); handler.post(monitor);
     }
-    @Override public void onPause() { visible = false; chatGpt.connection.setForeground(false); handler.removeCallbacks(monitor); super.onPause(); }
+    @Override public void onPause() {
+        visible = false; chatGpt.connection.setForeground(false); handler.removeCallbacks(monitor);
+        if (syncResumed) { syncResumed = false; ForegroundSync.onPause(this); }
+        super.onPause();
+    }
     @Override public void onDestroy() { chatGpt.connection.close(); checks.shutdownNow(); super.onDestroy(); }
 
     @Override public void onBackPressed() {
@@ -278,13 +284,15 @@ public final class MainActivity extends Activity {
                 .setMessage("The watch app must be updated with the new token before it can send meals again.")
                 .setPositiveButton("Generate", (d, which) -> {
                     if (!Pairing.rotate(this)) {
-                        Toast.makeText(this, "Could not save a new pairing token. Check device storage and try again.", Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, "Could not save a new pairing token. The previous token stays active.", Toast.LENGTH_LONG).show();
+                        refresh();
                         return;
                     }
                     if (pairingTokenText != null) pairingTokenText.setText(Pairing.token(this));
                     stopService(new Intent(this, MealService.class));
                     BridgeStartup.start(this);
                     Toast.makeText(this, "New pairing token generated", Toast.LENGTH_SHORT).show();
+                    refresh();
                 })
                 .setNegativeButton("Cancel", null)
                 .create();
@@ -304,6 +312,15 @@ public final class MainActivity extends Activity {
                     burn ? BridgeUi.GREEN : BridgeUi.AMBER, burn ? 0xff103a35 : BridgeUi.AMBER_SOFT);
         }
         if (pairingTokenText != null) pairingTokenText.setText(Pairing.token(this));
+        if (pairingNote != null) {
+            if (Pairing.persistenceFailed()) {
+                pairingNote.setText("The pairing token could not be saved to storage. It may change after the app restarts.");
+                pairingNote.setTextColor(BridgeUi.AMBER);
+            } else {
+                pairingNote.setText("Local port " + BuildConfig.RELAY_PORT + ". The token is generated on this phone and is never built into the app. The relay only listens on loopback.");
+                pairingNote.setTextColor(BridgeUi.MUTED);
+            }
+        }
         if (status != null) {
             status.setText("Meal access  \u00b7  " + (meals ? "Ready" : "Permission needed") +
                     "\nCalorie burn  \u00b7  " + (burn ? "Ready" : "Permission needed") +

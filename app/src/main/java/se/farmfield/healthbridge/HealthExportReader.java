@@ -49,9 +49,9 @@ final class HealthExportReader implements AutoCloseable {
     static String compatibilityNote(boolean history,boolean background){
         if(history&&background)return "";
         var missing=new ArrayList<String>();
-        if(!history)missing.add("health history older than 30 days");
-        if(!background)missing.add("background reads");
-        return "This device's Health Connect version does not support "+String.join(" or ",missing)+". Export uses the data available to Health Bridge.";
+        if(!history)missing.add("health history older than 30 days (the first import covers the available 30 days)");
+        if(!background)missing.add("background reads (export refreshes while Health Bridge is open)");
+        return "This device's Health Connect version does not support "+String.join(" or ",missing)+".";
     }
     static List<String> missing(Context context) {
         var result=new ArrayList<String>();for(String permission:permissions(context))if(context.checkSelfPermission(permission)!=PackageManager.PERMISSION_GRANTED)result.add(permission.substring(permission.lastIndexOf('.')+1));return result;

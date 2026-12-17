@@ -25,7 +25,7 @@ public final class OnboardingActivity extends Activity {
     private LinearLayout progressRow;
     private Button connectButton, skipButton, disconnectButton, finishButton;
 
-    private boolean visible, busy, zeppSkipped, zeppError, zeppConnected;
+    private boolean visible, busy, zeppSkipped, zeppError, zeppConnected, syncResumed;
     private String fileError, zeppProgress = "";
     private final ExecutorService tasks = Executors.newSingleThreadExecutor();
 
@@ -170,26 +170,40 @@ public final class OnboardingActivity extends Activity {
     }
 
     private void acceptOnboardingFile(Uri uri) {
-        try {
-            ExportFile.accept(this, uri);
-            settings.enabled(true);
-            fileError = null;
-            HealthExportWorker.schedule(this);
-            HealthExportWorker.now(this);
-        } catch (RuntimeException error) {
-            fileError = error.getMessage() == null ? "That file could not be used. Choose another location." : error.getMessage();
-        }
-        refresh();
+        // Destination replacement can wait for a running export's final write; keep it off the UI thread.
+        tasks.execute(() -> {
+            String failure = null;
+            try {
+                ExportFile.accept(this, uri);
+            } catch (RuntimeException error) {
+                failure = error.getMessage() == null ? "That file could not be used. Choose another location." : error.getMessage();
+            }
+            String error = failure;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                if (error != null) {
+                    fileError = error;
+                } else {
+                    settings.enabled(true);
+                    fileError = null;
+                    HealthExportWorker.schedule(this);
+                    HealthExportWorker.now(this);
+                }
+                refresh();
+            });
+        });
     }
 
     @Override protected void onResume() {
         super.onResume();
         visible = true;
+        if (!syncResumed) { syncResumed = true; ForegroundSync.onResume(this); }
         refresh();
     }
 
     @Override protected void onPause() {
         visible = false;
+        if (syncResumed) { syncResumed = false; ForegroundSync.onPause(this); }
         saveIdentity();
         super.onPause();
     }

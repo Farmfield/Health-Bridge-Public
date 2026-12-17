@@ -73,7 +73,18 @@ public class ExportScreenTest {
         controller.pause().stop().destroy();
     }
 
-    @Test public void selectingAnExistingFileRequiresConfirmationBeforeChangingTheDestination() {
+    private static android.app.AlertDialog awaitDialog() throws Exception {
+        long end = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < end) {
+            shadowOf(android.os.Looper.getMainLooper()).idle();
+            android.app.AlertDialog dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+            if (dialog != null && dialog.isShowing()) return dialog;
+            Thread.sleep(20);
+        }
+        return org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+    }
+
+    @Test public void selectingAnExistingFileRequiresConfirmationBeforeChangingTheDestination() throws Exception {
         ActivityController<ExportActivity> controller = Robolectric.buildActivity(ExportActivity.class).setup();
         ExportActivity activity = controller.get();
         Uri uri = Uri.parse("content://docs/document/primary%3ADownload%2FBudget.xlsx");
@@ -82,7 +93,7 @@ public class ExportScreenTest {
         shadowOf(app.getContentResolver()).registerInputStream(uri, new java.io.ByteArrayInputStream("unrelated".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         Intent result = new Intent().setData(uri);
         activity.onActivityResult(201, android.app.Activity.RESULT_OK, result);
-        android.app.AlertDialog dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+        android.app.AlertDialog dialog = awaitDialog();
         assertNotNull("Existing-file selection must show a confirmation dialog", dialog);
         String message = String.valueOf(shadowOf(dialog).getMessage());
         assertTrue("Dialog names the actual file", message.contains("Budget.xlsx"));
@@ -110,7 +121,7 @@ public class ExportScreenTest {
                 new XlsxWriter.Sheet("Read Me", java.util.List.of("Tab", "Column", "Note"), java.util.List.of())), java.time.Instant.EPOCH);
         shadowOf(app.getContentResolver()).registerInputStream(uri, new java.io.ByteArrayInputStream(workbook));
         activity.onActivityResult(201, android.app.Activity.RESULT_OK, new Intent().setData(uri));
-        android.app.AlertDialog dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+        android.app.AlertDialog dialog = awaitDialog();
         assertNotNull(dialog);
         String message = String.valueOf(shadowOf(dialog).getMessage());
         assertTrue(message.contains("Health Bridge.xlsx"));

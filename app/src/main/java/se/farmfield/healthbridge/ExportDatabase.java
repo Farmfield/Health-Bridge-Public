@@ -9,28 +9,31 @@ import java.util.*;
 
 /** Durable source mirror, pending changes and prepared daily/workout caches. */
 final class ExportDatabase extends SQLiteOpenHelper {
+    static final int VERSION=2;
     private static final Set<String> WORKOUT_INPUTS=Set.of("exercise","heart_rate","distance","active_calories");
-    ExportDatabase(Context context) { super(context,"health-export.db",null,1); }
+    ExportDatabase(Context context) { super(context,"health-export.db",null,VERSION); }
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE meta (key TEXT PRIMARY KEY,value TEXT NOT NULL)");
         db.execSQL("CREATE TABLE records (id TEXT PRIMARY KEY,type TEXT,source TEXT,start_ms INTEGER,json TEXT,generation TEXT)");
+        db.execSQL("CREATE INDEX records_type_start ON records(type,start_ms)");
         db.execSQL("CREATE TABLE parts (id TEXT,date TEXT,type TEXT,source TEXT,start_ms INTEGER,json TEXT,PRIMARY KEY(id,date))");
         db.execSQL("CREATE INDEX parts_by_date ON parts(date)");
         db.execSQL("CREATE TABLE dirty_dates (date TEXT PRIMARY KEY,prepared INTEGER DEFAULT 0)");
-        db.execSQL("CREATE TABLE dirty_measurements (id TEXT PRIMARY KEY)");
         db.execSQL("CREATE TABLE daily (date TEXT PRIMARY KEY,json TEXT)");
-        db.execSQL("CREATE TABLE row_index (tab TEXT,key TEXT,row_number INTEGER,PRIMARY KEY(tab,key))");
-        db.execSQL("CREATE TABLE uploaded_rows (tab TEXT,row_number INTEGER,fingerprint TEXT,PRIMARY KEY(tab,row_number))");
     }
     @Override public void onUpgrade(SQLiteDatabase db,int before,int after) {
         if(before>after)throw new IllegalStateException("Unsupported export database version");
-        // Sequential, transactional migrations belong here whenever VERSION is raised; never drop data.
-        throw new IllegalStateException("Unsupported export database version");
-    }
-    @Override public void onOpen(SQLiteDatabase db) {
-        super.onOpen(db);
-        // Backward-compatible index for summary and type queries; safe on existing databases.
-        db.execSQL("CREATE INDEX IF NOT EXISTS records_type_start ON records(type,start_ms)");
+        if(before<2&&after>=2){
+            // Version 2 returns to a workbook-only local mirror: the Sheets-era upload
+            // bookkeeping is retired, while every source record, daily row, pending cursor
+            // and workout cache entry is preserved. SQLiteOpenHelper wraps this in a transaction.
+            db.execSQL("DROP TABLE IF EXISTS dirty_measurements");
+            db.execSQL("DROP TABLE IF EXISTS row_index");
+            db.execSQL("DROP TABLE IF EXISTS uploaded_rows");
+            db.execSQL("DELETE FROM meta WHERE key IN ('reconcile_generation','remote_keys_reconciled')");
+            db.execSQL("CREATE INDEX IF NOT EXISTS records_type_start ON records(type,start_ms)");
+        }
+        if(after>2)throw new IllegalStateException("Unsupported export database version");
     }
     String getMeta(String key,String fallback) {
         try(Cursor c=getReadableDatabase().rawQuery("SELECT value FROM meta WHERE key=?",new String[]{key})){return c.moveToFirst()?c.getString(0):fallback;}
@@ -59,10 +62,9 @@ final class ExportDatabase extends SQLiteOpenHelper {
             part.put("start_ms",record.start.toEpochMilli());part.put("json",new JSONObject(entry.getValue()).toString());db.insertOrThrow("parts",null,part);dirtyDate(db,date);
             if(WORKOUT_INPUTS.contains(record.type))workoutDates.add(date);
         }
-        if(record.measurement())db.execSQL("INSERT OR IGNORE INTO dirty_measurements VALUES(?)",new Object[]{record.id});
     }
     private void remove(SQLiteDatabase db,String id,Set<String> workoutDates) {
-        markExisting(db,id,workoutDates);db.execSQL("INSERT OR IGNORE INTO dirty_measurements VALUES(?)",new Object[]{id});
+        markExisting(db,id,workoutDates);
         meta("workout:"+id,null);
         db.delete("records","id=?",new String[]{id});db.delete("parts","id=?",new String[]{id});
     }
@@ -82,6 +84,7 @@ final class ExportDatabase extends SQLiteOpenHelper {
             for(var record:records)upsert(db,record,generation,workoutDates);
             for(String id:deleted)remove(db,id,workoutDates);
             invalidateWorkouts(db,workoutDates);
+            reconcileCloudSleep(db,workoutDates);
             if(pendingToken!=null)meta("pending_token",pendingToken);
             if(scanType!=null){meta("scan_type",scanType);meta("scan_page",scanPage);}
             db.setTransactionSuccessful();
@@ -122,6 +125,21 @@ final class ExportDatabase extends SQLiteOpenHelper {
     private static LocalDate cloudDate(String id){
         try{return LocalDate.parse(id.substring(ZeppSleep.ID_PREFIX.length()));}catch(Exception ignored){return null;}
     }
+    /**
+     * When Health Connect delivers a matching Zepp sleep session, retire the cloud copy
+     * regardless of its age so historical duplicates cannot persist outside the fetch window.
+     */
+    private void reconcileCloudSleep(SQLiteDatabase db,Set<String> workoutDates) throws JSONException {
+        var stale=new ArrayList<String>();
+        try(Cursor c=db.rawQuery("SELECT id FROM records WHERE id LIKE 'zepp-cloud:%'",null)){
+            while(c.moveToNext())stale.add(c.getString(0));
+        }
+        for(String id:stale){
+            ExportRecord cloud=null;
+            try(Cursor c=db.rawQuery("SELECT json FROM records WHERE id=?",new String[]{id})){if(c.moveToFirst())cloud=ExportRecord.parse(c.getString(0));}
+            if(cloud!=null&&hasSleepSession(cloud.start,cloud.end))remove(db,id,workoutDates);
+        }
+    }
     /** Explicit user disconnect: remove every cloud-derived sleep night. */
     void clearCloud() {
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
@@ -153,9 +171,6 @@ final class ExportDatabase extends SQLiteOpenHelper {
     }
     Set<LocalDate> dirtyDates() {
         Set<LocalDate> dates=new TreeSet<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT date FROM dirty_dates",null)){while(c.moveToNext())dates.add(LocalDate.parse(c.getString(0)));}return dates;
-    }
-    Set<String> dirtyMeasurements() {
-        Set<String> ids=new TreeSet<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT id FROM dirty_measurements",null)){while(c.moveToNext())ids.add(c.getString(0));}return ids;
     }
     Set<LocalDate> unpreparedDates() {
         Set<LocalDate> dates=new TreeSet<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT date FROM dirty_dates WHERE prepared=0",null)){while(c.moveToNext())dates.add(LocalDate.parse(c.getString(0)));}return dates;
@@ -231,8 +246,7 @@ final class ExportDatabase extends SQLiteOpenHelper {
     void commitExport(String exportedAt) {
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
             meta("committed_token",getMeta("pending_token",getMeta("committed_token","")));meta("pending_token",null);
-            db.delete("dirty_dates",null,null);db.delete("dirty_measurements",null,null);db.delete("uploaded_rows",null,null);
-            db.delete("row_index",null,null);meta("pending_export_time",null);meta("reconcile_generation",null);meta("remote_keys_reconciled",null);meta("last_success",exportedAt);
+            db.delete("dirty_dates",null,null);meta("pending_export_time",null);meta("last_success",exportedAt);
             db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }

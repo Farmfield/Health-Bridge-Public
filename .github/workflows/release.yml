@@ -41,12 +41,22 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
-      - name: Decode release signing keystore
+      - name: Decode release signing keystore and validate signing secrets
         env:
           KEYSTORE_BASE64: ${{ secrets.HEALTH_BRIDGE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.HEALTH_BRIDGE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HEALTH_BRIDGE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.HEALTH_BRIDGE_KEY_PASSWORD }}
+          SIGNER_SHA256: ${{ secrets.HEALTH_BRIDGE_SIGNER_SHA256 }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "Missing repository secret HEALTH_BRIDGE_KEYSTORE_BASE64; refusing to publish an unsigned or debug-signed release."
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD SIGNER_SHA256; do
+            if [ -z "${!name}" ]; then
+              echo "Missing repository secret $name; refusing to publish an unsigned or unverified release."
+              exit 1
+            fi
+          done
+          if ! [[ "$SIGNER_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "HEALTH_BRIDGE_SIGNER_SHA256 must be exactly 64 hexadecimal characters."
             exit 1
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/health-bridge-release.jks"
@@ -73,7 +83,7 @@ jobs:
           EXPECTED_SIGNER_SHA256: ${{ secrets.HEALTH_BRIDGE_SIGNER_SHA256 }}
         run: |
           set -o pipefail
-          pwsh -NoProfile -File tools/verify-apk.ps1 -Apk app/build/outputs/apk/release/app-release.apk -ExpectedSignerSha256 "$EXPECTED_SIGNER_SHA256" | tee verify.json
+          pwsh -NoProfile -File tools/verify-apk.ps1 -Apk app/build/outputs/apk/release/app-release.apk -ExpectedSignerSha256 "$EXPECTED_SIGNER_SHA256" -RequireExpectedSigner | tee verify.json
           VERSION=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 

@@ -184,14 +184,21 @@ public class ExportFileTest {
         assertEquals(ExportSettings.State.IDLE, settings.state());
     }
 
-    @Test public void resyncRequestsAreCoalescedAndConsumedOnce() {
-        assertFalse(settings.resyncPending());
-        settings.setResyncPending(true);
-        settings.setResyncPending(true);
-        assertTrue(settings.resyncPending());
-        assertTrue(settings.takeResyncPending());
-        assertFalse(settings.resyncPending());
-        assertFalse(settings.takeResyncPending());
+    @Test public void syncRequestsUseMonotonicGenerationsRecordedWhenHandled() {
+        assertEquals(0, settings.requestSyncGeneration());
+        long first = settings.requestSync();
+        long second = settings.requestSync();
+        assertEquals(1, first);
+        assertEquals(2, second);
+        assertEquals(2, settings.requestSyncGeneration());
+        assertEquals(0, settings.handledGeneration());
+        settings.handledGeneration(1);
+        assertEquals(1, settings.handledGeneration());
+        settings.handledGeneration(2);
+        assertEquals(2, settings.handledGeneration());
+        // Older generations never move the handled marker backwards.
+        settings.handledGeneration(1);
+        assertEquals(2, settings.handledGeneration());
     }
 
     @Test public void pauseStoresExplicitStateAndStatus() {

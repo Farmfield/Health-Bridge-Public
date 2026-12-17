@@ -1,3 +1,54 @@
+Health Bridge Public 1.0.2 - concurrency, database v2 and compatibility hardening
+
+Synchronization and lifecycle
+- Android 14 devices whose Health Connect module lacks background reads now use
+  ForegroundSync: sync runs on a background thread only while an activity is
+  resumed, leaving the app stops work before any destructive replacement starts,
+  and the next resume continues. Hourly WorkManager reads are no longer scheduled
+  on those devices and any previously scheduled periodic work is cancelled.
+- Health Connect ERROR_UNKNOWN is no longer treated as an unsupported-background
+  signal; only ERROR_SECURITY/ERROR_UNSUPPORTED_OPERATION map to that message,
+  and permission denials get their own permission-required state.
+- Sync requests use monotonic persisted generation counters instead of a boolean
+  flag. A pass records the generation it covers only after acquiring the
+  serialization lock, requests arriving during a pass are never consumed and
+  discarded, appended WorkManager work (APPEND_OR_REPLACE) closes the completion
+  race, and reaching the pass limit or budget schedules a follow-up.
+- Destination replacement and the final workbook write + cursor commit + success
+  update share a dedicated lock. File acceptance now runs off the UI thread so
+  it can wait for an in-progress final copy without blocking the screen; an
+  obsolete export can no longer overwrite a newly selected destination or release
+  its permission mid-write.
+- One monotonic overall deadline governs every consecutive pass and reserves a
+  fixed window for the final non-cancellable SAF copy. Additional passes are
+  deferred when the remaining budget is too small. A completed copy is always
+  acknowledged, even if the app was backgrounded during the final copy.
+- Abandoned private health-export-*.xlsx temp workbooks from a killed process are
+  removed at the start of the next serialized export.
+
+Database version 2
+- The export database migrates from version 1 to 2 transactionally: normalized
+  records, parts, daily rows, pending/committed sync tokens and workout caches are
+  preserved; obsolete Sheets-era tables (dirty_measurements, row_index,
+  uploaded_rows) and legacy reconciliation metadata are removed; the
+  records(type,start_ms) index is created. Fresh installs create only the v2
+  schema. Update-path bookkeeping operations were removed from the writer.
+- When Health Connect delivers a Zepp sleep session, any matching cloud-derived
+  night is retired regardless of age, so historical duplicates cannot persist
+  after they leave the 7-day fetch window. Unmatched cloud-only nights remain.
+
+Data safety and maintenance
+- Existing-workbook inspection now runs on a background thread and stops as soon
+  as the core creator or workbook sheet list identifies the file, instead of
+  blocking the UI thread while scanning ZIP entries.
+- Pairing token persistence keeps the process-confirmed token authoritative,
+  restores the previous preference value in memory after a failed rotation, and
+  reports initial-save failure in Settings. The relay, displayed token and
+  preferences can no longer disagree after storage failures.
+- The release workflow fails before building if any signing secret is missing or
+  malformed and runs the APK verifier with -RequireExpectedSigner, so publication
+  is impossible without a matching 64-hex signing certificate fingerprint.
+
 Health Bridge Public 1.0.1 - data safety, release signing and sync hardening
 
 Security and data safety

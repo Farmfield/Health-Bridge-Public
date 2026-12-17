@@ -4,7 +4,7 @@ Open-source Android companion for the Amazfit watch apps **Food Log**, **Health 
 
 - **Package:** `se.farmfield.healthbridge.public`
 - **App label:** Health Bridge Public
-- **Version:** 1.0.1 (versionCode 2)
+- **Version:** 1.0.2 (versionCode 3)
 - **Requires:** Android 14+ (API 34) with Health Connect
 - **Binary:** universal pure-Java APK, no native libraries, no ABI splits, no Google Play services dependency
 
@@ -17,9 +17,9 @@ This is the public, open-source edition. It has **no cloud backend and no Google
 - **Watch meal relay:** authenticated loopback HTTP server (`127.0.0.1:52841`) used by the watch apps. Endpoints include `/health`, `/status`, `/foods`, `/meal`, `/check`, `/nutrition/label`, `/nutrition/today`, `/hrv/today`, `/energy/today`, `/zepp/refresh` and `/export/sync`. The bearer token is generated on the phone, shown in **Settings → Watch pairing**, and never compiled into the APK.
 - **Health Connect:** writes nutrition records sent from the watch; reads nutrition, sleep, activity, heart rate, HRV, SpO2, blood pressure, weight, body composition, height, basal metabolic rate and exercise sessions for the export. Only the documented nutrition write touches Health Connect; everything else is read-only.
 - **Local health file:** create a new spreadsheet (default `Health Bridge.xlsx`) or pick an existing file with Android's Storage Access Framework. The picker requests local-only storage. Each sync rewrites a valid `.xlsx` workbook with the sheets **Daily**, **Weekly**, **Measurements**, **Workouts** and **Read Me**, which opens in Excel, Google Sheets or LibreOffice.
-- **Existing files are confirmed first:** choosing an existing document shows its real filename, explains that every sheet and content will be replaced, detects a previous Health Bridge workbook, and offers **Create new file** as the safe alternative. Nothing is written until you confirm, and file validation never truncates the document.
-- **Hourly local sync:** WorkManager periodic work (plus a manual **Update health file** button) collects Health Connect changes and rewrites the workbook. It needs no internet connection. Syncs build and validate the workbook in an app-private temporary file first, then copy it to the chosen document, and requests made during a running sync are coalesced into a follow-up pass.
-- **Zepp Cloud sleep (optional):** signs in with your own Zepp account and fetches the last 7 days of nightly sleep so last night's sleep is present before Zepp writes it to Health Connect. Health Connect stays the primary source once it delivers the same Zepp session. Older cloud-only nights and nights omitted by a partial response are preserved until Health Connect catches up or you disconnect Zepp Cloud. The Zepp password is never stored; the session token is encrypted with Android Keystore.
+- **Existing files are confirmed first:** choosing an existing document inspects it on a background thread (stopping at the first identifying entry), shows its real filename, explains that every sheet and content will be replaced, detects a previous Health Bridge workbook, and offers **Create new file** as the safe alternative. Nothing is written until you confirm, and file validation never truncates the document.
+- **Hourly local sync:** WorkManager periodic work (plus a manual **Update health file** button) collects Health Connect changes and rewrites the workbook. It needs no internet connection. Syncs build and validate the workbook in an app-private temporary file first, then copy it to the chosen document. Sync requests use monotonic generation counters so requests made during a running sync always trigger a follow-up pass, and destination replacement is serialized off the UI thread with the final copy and acknowledgement. Older Android 14 Health Connect modules without background reads use lifecycle-aware foreground sync instead of hourly background reads.
+- **Zepp Cloud sleep (optional):** signs in with your own Zepp account and fetches the last 7 days of nightly sleep so last night's sleep is present before Zepp writes it to Health Connect. Health Connect stays the primary source once it delivers the same Zepp session from the Zepp source app. Older cloud-only nights and nights omitted by a partial response are preserved until Health Connect catches up or you disconnect Zepp Cloud; a matching Health Connect delivery retires the cloud copy regardless of age. The Zepp password is never stored; the session token is encrypted with Android Keystore.
 - **ChatGPT meal drafts (optional, experimental):** connect your own ChatGPT account in Settings to turn a meal description into a draft food entry. Only the entered description is sent when you tap Create draft; drafts are reviewed before saving. Sign-in uses an experimental OAuth flow that OpenAI may change.
 - **Food lists editor and nutrition log:** manage the food catalog synced to the watch and review, rename or delete nutrition entries written by Health Bridge.
 - **First-start setup guide:** walks through privacy, Health Connect export access, choosing the local health file and connecting Zepp Cloud. It can be re-opened from **Settings → Setup guide** or **Health Export → Setup guide**.
@@ -33,7 +33,7 @@ This is the public, open-source edition. It has **no cloud backend and no Google
 
 ### Release signing
 
-- **1.0.1 and later** are signed with a persistent release key held by the maintainer and stored only as encrypted GitHub Actions repository secrets (`HEALTH_BRIDGE_KEYSTORE_BASE64`, `HEALTH_BRIDGE_KEYSTORE_PASSWORD`, `HEALTH_BRIDGE_KEY_ALIAS`, `HEALTH_BRIDGE_KEY_PASSWORD`, `HEALTH_BRIDGE_SIGNER_SHA256`). The release workflow refuses to publish if the secrets are missing and rejects any APK whose signing certificate does not match `HEALTH_BRIDGE_SIGNER_SHA256`. Later 1.0.x releases can therefore update an installed 1.0.1+ app in place, keeping local history, food catalog, pairing token, sessions and file access.
+- **1.0.1 and later** are signed with a persistent release key held by the maintainer and stored only as encrypted GitHub Actions repository secrets (`HEALTH_BRIDGE_KEYSTORE_BASE64`, `HEALTH_BRIDGE_KEYSTORE_PASSWORD`, `HEALTH_BRIDGE_KEY_ALIAS`, `HEALTH_BRIDGE_KEY_PASSWORD`, `HEALTH_BRIDGE_SIGNER_SHA256`). The release workflow refuses to build if any signing secret is missing or malformed and runs the APK verifier with `-RequireExpectedSigner`, rejecting any APK whose signing certificate does not match the 64-hex `HEALTH_BRIDGE_SIGNER_SHA256`. **1.0.2** updates an installed **1.0.1** in place, keeping local history, food catalog, pairing token, sessions and file access (the export database migrates automatically from version 1 to version 2).
 - **1.0.0** was debug-signed with a per-run key and cannot be updated in place; uninstall the 1.0.0 copy once before installing 1.0.1 or later.
 - Debug builds (`:app:assembleDebug`) remain signed with the developer's local debug keystore and are for development only.
 
@@ -87,7 +87,7 @@ Both editions can be installed together, but both default to relay port `52841` 
 - **No Health Bridge server, no analytics, no ads, no tracking.**
 - **Local health file:** stays wherever you save it on the phone. Health Bridge Public only reads/writes the one document URI you picked, using a persisted Storage Access Framework permission. The file picker requests local-only storage (`EXTRA_LOCAL_ONLY`), so cloud document providers are hidden where the picker supports it; no app can guarantee that a local folder is not synced by another app, so avoid choosing a folder another sync app manages. Uninstalling the app removes its local database and preferences; your exported file remains where you saved it.
 - **Health Connect:** used only for the categories you grant. Export access covers read permissions for the export categories, background access and history where the device's Health Connect version supports them.
-  - Full history (about three months on first import) and background reads require Health Connect with Android U extension 13 or newer. On Android 14 builds with an older Health Connect module those two permissions do not exist; the app omits them, imports the available 30 days instead, tells you about the limitation, and refreshes while Health Bridge is open. It never stays stuck on missing permissions that cannot be granted.
+  - Full history (about three months on first import) and background reads require Health Connect with Android U extension 13 or newer. On Android 14 builds with an older Health Connect module those two permissions do not exist; the app omits them, imports the available 30 days instead, tells you about the limitation, skips hourly background reads, and refreshes with lifecycle-aware foreground sync while Health Bridge is open. It never stays stuck on missing permissions that cannot be granted.
 - **Zepp Cloud (optional):** talks only to Zepp's HTTPS endpoints using the email/password/country you enter. The password is used for the login request and never stored; the session token is encrypted with an Android Keystore AES-GCM key. Once connected, the scheduled hourly sync fetches the last 7 days in the background, so this is a recurring background request until you disconnect Zepp Cloud or pause export. Logging out clears it. This integration is unofficial and may stop working if Zepp changes its service.
 - **ChatGPT (optional):** talks only to OpenAI endpoints using your own account. Credentials/tokens are encrypted with Android Keystore. Only the meal description you type is sent when you tap Create draft; the food list and Health Connect history are never sent. Not affiliated with OpenAI.
 - **Watch relay:** binds to `127.0.0.1` only, requires the per-install bearer token, and never exposes health data beyond the endpoints your watch apps call.
@@ -96,7 +96,7 @@ Both editions can be installed together, but both default to relay port `52841` 
 ## Requirements and compatibility
 
 - Android 14 (API 34) or newer with Health Connect available. The app uses platform `android.health.connect` APIs (compile/target SDK 35), so older Android versions are not supported.
-- Full history import and background Health Connect reads need Health Connect with Android U extension 13+; older compatible Android 14 builds get 30-day initial history and refresh while the app is open, with an on-screen compatibility note.
+- Full history import and background Health Connect reads need Health Connect with Android U extension 13+; older compatible Android 14 builds get 30-day initial history and lifecycle-aware foreground sync while the app is open (no hourly background reads), with an on-screen compatibility note.
 - Pure Java with native Android views. No NDK, no native libraries, no ABI splits: the single APK is universal across Android 14+ phones (ARM64, x86_64, etc.).
 - No Google Play services libraries are included. Google Drive/Google Sheets export and its OAuth dependency were removed from this public edition.
 
@@ -105,12 +105,12 @@ Both editions can be installed together, but both default to relay port `52841` 
 ```
 app/src/main/java/se/farmfield/healthbridge/
   MainActivity, OnboardingActivity, ExportActivity      main tabs, first-start guide, local export UI
-  ExportConfirm, ExportFile, ExportSettings              file confirmation, SAF access, explicit sync states
+  ExportConfirm, ExportFile, ExportSettings              background confirmation, SAF access, explicit states
   MealService, BridgeProbe, BridgeStartup, Pairing       loopback watch relay and per-install token
   HealthStore, NutritionHistoryActivity, FoodEditor...   Health Connect writes/reads, food catalog, drafts
-  HealthExportReader, ExportDatabase, ExportTables...    Health Connect history reader and local cache
+  HealthExportReader, ExportDatabase, ExportTables...    Health Connect history reader, local cache, schema v2
   WorkoutExport, LocalWorkbook, XlsxWriter               streamed workbook generation and workout indexing
-  HealthExportWorker                                     hourly local sync, coalesced requests, Zepp Cloud
+  HealthExportWorker, ForegroundSync                     serialized sync, generation requests, foreground fallback
   ZeppCloudClient, ZeppSleep, ZeppSessionStore...        optional Zepp Cloud sleep
   chatgpt/                                               optional ChatGPT OAuth and drafts
 android-ui-shared/se/farmfield/healthui/SharedUi.java    vendored shared design-system UI
@@ -124,7 +124,7 @@ design/                                                  OpenAI logo source (Sim
 
 ## Testing
 
-`.\gradlew.bat :app:testDebugUnitTest` runs JUnit and Robolectric tests covering Health Connect record normalization and permission availability, export table calculations (including main-sleep selection), the streamed XLSX writer (valid ZIP/OOXML, sheet names, headers, numeric/string/blank cells, XML escaping), local workbook generation and cancellation, export database state and cloud-night retention, SAF file validation/confirmation, destination revisions, explicit export states, per-install pairing tokens, the setup guide, Health Export UI, nutrition inspection pagination, Zepp Cloud sleep parsing and refresh-journal bounds, ChatGPT card/draft flows and workout indexing.
+`.\gradlew.bat :app:testDebugUnitTest` runs JUnit and Robolectric tests covering Health Connect record normalization and permission availability, export table calculations (including main-sleep selection), the streamed XLSX writer (valid ZIP/OOXML, sheet names, headers, numeric/string/blank cells, XML escaping), local workbook generation and cancellation, export database state, v1-to-v2 migration, cloud-night retention/reconciliation, SAF file validation/confirmation, destination revisions, request generations, foreground gating, stale temp cleanup, explicit export states, per-install pairing tokens including simulated commit failures, the setup guide, Health Export UI, nutrition inspection pagination, Zepp Cloud sleep parsing and refresh-journal bounds, ChatGPT card/draft flows and workout indexing.
 
 ## Credits and design
 

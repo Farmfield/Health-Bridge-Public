@@ -1,45 +1,78 @@
 package se.farmfield.healthbridge;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import java.security.SecureRandom;
 
 /**
  * Per-install watch relay pairing token. The token is generated on the phone
  * and shown in Settings so the watch app can be configured with it. No token
  * is compiled into the APK.
+ *
+ * SharedPreferences updates its in-memory map before commit() reports disk
+ * failure, so the process-confirmed token stays authoritative and a failed
+ * rotation restores the previous preference value in memory.
  */
 final class Pairing {
     private static final String PREFS = "bridge", KEY = "pairing_token";
-    private static volatile String processToken;
+    private static volatile String confirmedToken;
+    private static volatile boolean saveFailed;
 
     private Pairing() {}
 
-    /** Returns the stored 64-character lowercase hex token, creating one on first use. */
-    static synchronized String token(Context context) {
-        var prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String value = prefs.getString(KEY, "");
-        if (isValid(value)) {
-            processToken = value;
-            return value;
-        }
-        value = generate();
-        if (prefs.edit().putString(KEY, value).commit()) {
-            processToken = value;
-            return value;
-        }
-        // Storage failed: keep one consistent token for this process rather than handing out
-        // a different value to the UI, the relay and the probe on every call.
-        if (processToken == null || !isValid(processToken)) processToken = value;
-        return processToken;
+    private static SharedPreferences prefs(Context context) {
+        return context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    /** Replaces the persisted token. Returns false without changing anything if storage fails. */
+    /** Returns the stored 64-character lowercase hex token, creating one on first use. */
+    static synchronized String token(Context context) {
+        return token(prefs(context));
+    }
+
+    static synchronized String token(SharedPreferences prefs) {
+        if (isValid(confirmedToken)) return confirmedToken;
+        String persisted = prefs.getString(KEY, "");
+        if (isValid(persisted)) {
+            confirmedToken = persisted;
+            saveFailed = false;
+            return persisted;
+        }
+        String generated = generate();
+        boolean saved = prefs.edit().putString(KEY, generated).commit();
+        confirmedToken = generated;
+        saveFailed = !saved;
+        return generated;
+    }
+
+    /** Replaces the persisted token. Returns false and restores the previous token if storage fails. */
     static synchronized boolean rotate(Context context) {
-        var prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String value = generate();
-        if (!prefs.edit().putString(KEY, value).commit()) return false;
-        processToken = value;
-        return true;
+        return rotate(prefs(context));
+    }
+
+    static synchronized boolean rotate(SharedPreferences prefs) {
+        String previous = token(prefs);
+        String next = generate();
+        boolean saved = prefs.edit().putString(KEY, next).commit();
+        if (saved) {
+            confirmedToken = next;
+            saveFailed = false;
+            return true;
+        }
+        // Undo the in-memory value SharedPreferencesImpl may already have published.
+        prefs.edit().putString(KEY, previous).commit();
+        confirmedToken = previous;
+        saveFailed = true;
+        return false;
+    }
+
+    /** True when the last token write could not be persisted to disk. */
+    static boolean persistenceFailed() {
+        return saveFailed;
+    }
+
+    static synchronized void resetForTests() {
+        confirmedToken = null;
+        saveFailed = false;
     }
 
     static String generate() {

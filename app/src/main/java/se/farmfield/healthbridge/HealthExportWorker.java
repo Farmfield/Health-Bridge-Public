@@ -3,6 +3,7 @@ package se.farmfield.healthbridge;
 import android.content.Context;
 import android.health.connect.HealthConnectException;
 import android.net.Uri;
+import android.os.SystemClock;
 import androidx.annotation.NonNull;
 import androidx.work.*;
 import java.io.BufferedOutputStream;
@@ -14,18 +15,30 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.zip.ZipFile;
 
 /**
  * One serialized export. Collects Health Connect changes, refreshes Zepp Cloud
  * sleep, prepares the daily/weekly caches and rewrites the complete local
- * workbook. Watch meal reception has its own service and lifecycle.
+ * workbook. On devices whose Health Connect module supports background reads
+ * the work runs hourly through WorkManager; older Android 14 modules use
+ * ForegroundSync while an activity is resumed.
  */
 public final class HealthExportWorker extends Worker {
     static final ReentrantLock LOCK = new ReentrantLock();
-    private static final String TAG = "health-history-export";
-    private static final long SYNC_BUDGET_MS = 8 * 60 * 1000;
-    private static final int MAX_CONSECUTIVE_PASSES = 3;
+    /** Serializes destination replacement with the final workbook write + acknowledgement. */
+    static final Object DESTINATION_LOCK = new Object();
+    static final String TAG = "health-history-export";
+    static final String REQUEST_GENERATION = "request_generation";
+    /** Overall budget for one worker/foreground execution, including every pass and final copies. */
+    static final long WORK_BUDGET_MS = 9 * 60 * 1000;
+    /** Reserved out of the overall budget for the final SAF document copy. */
+    static final long COPY_RESERVE_MS = 60 * 1000;
+    static final long MIN_PASS_BUDGET_MS = 30 * 1000;
+    static final int MAX_CONSECUTIVE_PASSES = 3;
+
+    enum Outcome { SUCCESS, RETRY, FAILURE }
 
     public HealthExportWorker(@NonNull Context context, @NonNull WorkerParameters params) { super(context, params); }
 
@@ -37,6 +50,12 @@ public final class HealthExportWorker extends Worker {
     static void schedule(Context context) {
         var settings = new ExportSettings(context);
         if (!settings.enabled()) return;
+        // Older Android 14 Health Connect modules cannot read while the app is in the background.
+        // Those devices use ForegroundSync while an activity is resumed instead of hourly reads.
+        if (!HealthExportReader.supportsBackground(context)) {
+            try { WorkManager.getInstance(context).cancelUniqueWork(TAG); } catch (RuntimeException ignored) { }
+            return;
+        }
         var request = new PeriodicWorkRequest.Builder(HealthExportWorker.class, 1, TimeUnit.HOURS)
                 .setConstraints(constraints())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
@@ -45,14 +64,20 @@ public final class HealthExportWorker extends Worker {
     }
 
     static void now(Context context) {
-        // A request that arrives while work is already running is not lost: the flag makes
-        // the active worker run another pass, and KEEP still avoids cancelling a running import.
-        new ExportSettings(context).setResyncPending(true);
+        long generation = new ExportSettings(context).requestSync();
+        if (!HealthExportReader.supportsBackground(context)) {
+            ForegroundSync.kick(context);
+            return;
+        }
+        Data input = new Data.Builder().putLong(REQUEST_GENERATION, generation).build();
         var request = new OneTimeWorkRequest.Builder(HealthExportWorker.class)
+                .setInputData(input)
                 .setConstraints(constraints())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .addTag(TAG).build();
-        WorkManager.getInstance(context).enqueueUniqueWork(TAG + "-manual", ExistingWorkPolicy.KEEP, request);
+        // APPEND_OR_REPLACE guarantees a follow-up work item when a request arrives while the
+        // previous manual work is still running; a generation already handled is skipped below.
+        WorkManager.getInstance(context).enqueueUniqueWork(TAG + "-manual", ExistingWorkPolicy.APPEND_OR_REPLACE, request);
     }
 
     static void pause(Context context) {
@@ -60,67 +85,113 @@ public final class HealthExportWorker extends Worker {
         WorkManager.getInstance(context).cancelAllWorkByTag(TAG);
     }
 
-    private boolean stopped(ExportSettings settings) { return isStopped() || !settings.enabled(); }
-
     @NonNull @Override public Result doWork() {
         var context = getApplicationContext();
-        Result result = Result.success();
-        for (int pass = 0; pass < MAX_CONSECUTIVE_PASSES; pass++) {
-            new ExportSettings(context).takeResyncPending();
-            result = runOnce(context);
-            boolean again = new ExportSettings(context).takeResyncPending();
-            if (!again || isStopped()) return result;
-            if (result == Result.retry()) return result;
-        }
-        return result;
+        long deadline = SystemClock.elapsedRealtime() + WORK_BUDGET_MS;
+        long trigger = getInputData().getLong(REQUEST_GENERATION, 0L);
+        Outcome outcome = runPasses(context, deadline, this::isStopped, trigger);
+        if (outcome.equals(Outcome.RETRY)) return Result.retry();
+        if (outcome.equals(Outcome.FAILURE)) return Result.failure();
+        return Result.success();
     }
 
-    private Result runOnce(Context context) {
+    /**
+     * Runs one or more serialized passes within a single monotonic overall deadline.
+     * Every request carries a monotonic generation; a pass snapshots the generation it
+     * handles before starting, so requests arriving mid-pass are never consumed and lost.
+     */
+    static Outcome runPasses(Context context, long overallDeadline, BooleanSupplier stopRequested, long triggerGeneration) {
         var settings = new ExportSettings(context);
-        var zepp = new ZeppSessionStore(context).load() != null;
-        if (!settings.enabled() && !zepp) return Result.success();
-        if (!LOCK.tryLock()) return Result.retry();
-        try (ExportDatabase db = new ExportDatabase(context)) {
-            ZoneId zone = zone(db);
-            if (!settings.enabled()) {
-                zeppCloud(db, settings, zone);
-                return Result.success();
+        if (triggerGeneration > 0 && triggerGeneration <= settings.handledGeneration()) return Outcome.SUCCESS;
+        Outcome outcome = Outcome.SUCCESS;
+        for (int pass = 0; pass < MAX_CONSECUTIVE_PASSES; pass++) {
+            if (stopRequested.getAsBoolean()) return outcome;
+            long target = settings.requestSyncGeneration();
+            outcome = runOnce(context, overallDeadline, stopRequested, target);
+            if (stopRequested.getAsBoolean()) return outcome;
+            long pending = settings.requestSyncGeneration();
+            if (pending == target) return outcome;
+            if (outcome.equals(Outcome.RETRY)) return outcome;
+            boolean roomLeft = SystemClock.elapsedRealtime() + COPY_RESERVE_MS + MIN_PASS_BUDGET_MS <= overallDeadline;
+            if (pass + 1 >= MAX_CONSECUTIVE_PASSES || !roomLeft) {
+                // Preserve the unhandled request: schedule a follow-up (or flag ForegroundSync).
+                now(context);
+                return outcome;
             }
-            String destination = settings.localUri();
-            if (destination.isEmpty()) { zeppCloud(db, settings, zone); return Result.failure(); }
-            long revision = settings.localRevision();
-            List<String> missing = HealthExportReader.missing(context);
-            if (!missing.isEmpty()) {
-                if (settings.sameDestination(destination, revision)) {
-                    settings.update(ExportSettings.State.PERMISSION_REQUIRED, "Health Connect export access is incomplete. Allow export access in Health Export.");
+        }
+        return outcome;
+    }
+
+    private static Outcome runOnce(Context context, long overallDeadline, BooleanSupplier stopRequested, long targetGeneration) {
+        var settings = new ExportSettings(context);
+        if (!LOCK.tryLock()) return Outcome.RETRY;
+        try {
+            cleanupTempWorkbooks(context);
+            // The pass only claims its generation after acquiring the serialization lock, so a
+            // concurrent worker that failed tryLock cannot mark the request as handled.
+            settings.handledGeneration(targetGeneration);
+            var zepp = new ZeppSessionStore(context).load() != null;
+            if (!settings.enabled() && !zepp) return Outcome.SUCCESS;
+            try (ExportDatabase db = new ExportDatabase(context)) {
+                ZoneId zone = zone(db);
+                if (!settings.enabled()) {
+                    zeppCloud(context, db, settings, zone);
+                    return Outcome.SUCCESS;
                 }
-                return Result.failure();
-            }
-            try {
-                return sync(context, settings, db, zone, destination, revision);
-            } catch (ExportFile.UnavailableException error) {
-                return failDestination(settings, destination, revision, ExportSettings.State.FILE_UNAVAILABLE, error.getMessage(), Result.failure());
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-                return Result.retry();
-            } catch (Exception error) {
-                HealthConnectException health = healthError(error);
-                if (health != null && !HealthExportReader.supportsBackground(context)
-                        && (health.getErrorCode() == HealthConnectException.ERROR_SECURITY
-                        || health.getErrorCode() == HealthConnectException.ERROR_UNKNOWN
-                        || health.getErrorCode() == HealthConnectException.ERROR_UNSUPPORTED_OPERATION)) {
-                    return failDestination(settings, destination, revision, ExportSettings.State.FAILED,
-                            "This device's Health Connect version does not support background reads. Open Health Bridge and tap Update health file to refresh.", Result.success());
+                String destination = settings.localUri();
+                if (destination.isEmpty()) { zeppCloud(context, db, settings, zone); return Outcome.FAILURE; }
+                long revision = settings.localRevision();
+                List<String> missing = HealthExportReader.missing(context);
+                if (!missing.isEmpty()) {
+                    if (settings.sameDestination(destination, revision)) {
+                        settings.update(ExportSettings.State.PERMISSION_REQUIRED, "Health Connect export access is incomplete. Allow export access in Health Export.");
+                    }
+                    return Outcome.FAILURE;
                 }
-                // No record bodies, tokens or paths in logs/UI.
-                String message = error instanceof IOException
-                        ? "Could not write the health file. Choose the file again in Health Export if this persists."
-                        : "Export interrupted (" + error.getClass().getSimpleName() + "). Will retry; open Health Export if this persists.";
-                return failDestination(settings, destination, revision, ExportSettings.State.RETRY_PENDING, message, Result.retry());
+                try {
+                    return sync(context, settings, db, zone, destination, revision, overallDeadline, stopRequested);
+                } catch (ExportFile.UnavailableException error) {
+                    return failDestination(settings, destination, revision, ExportSettings.State.FILE_UNAVAILABLE, error.getMessage(), Outcome.FAILURE);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    return Outcome.RETRY;
+                } catch (Exception error) {
+                    HealthConnectException health = healthError(error);
+                    if (health != null && health.getErrorCode() == HealthConnectException.ERROR_SECURITY) {
+                        if (!HealthExportReader.supportsBackground(context)) {
+                            return failDestination(settings, destination, revision, ExportSettings.State.FAILED,
+                                    "This device's Health Connect version does not support background reads. Keep Health Bridge open and tap Update health file to refresh.", Outcome.SUCCESS);
+                        }
+                        return failDestination(settings, destination, revision, ExportSettings.State.PERMISSION_REQUIRED,
+                                "Health Connect denied export access. Allow export access in Health Export.", Outcome.FAILURE);
+                    }
+                    if (health != null && health.getErrorCode() == HealthConnectException.ERROR_UNSUPPORTED_OPERATION
+                            && !HealthExportReader.supportsBackground(context)) {
+                        return failDestination(settings, destination, revision, ExportSettings.State.FAILED,
+                                "This device's Health Connect version does not support background reads. Keep Health Bridge open and tap Update health file to refresh.", Outcome.SUCCESS);
+                    }
+                    // No record bodies, tokens or paths in logs/UI.
+                    String message = error instanceof IOException
+                            ? "Could not write the health file. Choose the file again in Health Export if this persists."
+                            : "Export interrupted (" + error.getClass().getSimpleName() + "). Will retry; open Health Export if this persists.";
+                    return failDestination(settings, destination, revision, ExportSettings.State.RETRY_PENDING, message, Outcome.RETRY);
+                }
             }
         } catch (Exception error) {
-            return Result.retry();
+            return Outcome.RETRY;
         } finally { LOCK.unlock(); }
+    }
+
+    /** Removes abandoned private temp workbooks left by a previously killed process. */
+    static void cleanupTempWorkbooks(Context context) {
+        File[] files = context.getCacheDir().listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            String name = file.getName();
+            if (file.isFile() && name.startsWith("health-export-") && name.endsWith(".xlsx")) {
+                if (!file.delete()) file.deleteOnExit();
+            }
+        }
     }
 
     private static HealthConnectException healthError(Throwable error) {
@@ -132,14 +203,14 @@ public final class HealthExportWorker extends Worker {
     }
 
     /** Never reports completion or errors against a destination that was replaced mid-sync. */
-    private static Result failDestination(ExportSettings settings, String destination, long revision,
-                                         ExportSettings.State state, String message, Result result) {
+    private static Outcome failDestination(ExportSettings settings, String destination, long revision,
+                                           ExportSettings.State state, String message, Outcome outcome) {
         if (settings.sameDestination(destination, revision)) {
             settings.update(state, message);
-            return result;
+            return outcome;
         }
-        settings.setResyncPending(true);
-        return Result.success();
+        settings.requestSync();
+        return Outcome.SUCCESS;
     }
 
     private static void progress(ExportSettings settings, String destination, long revision, ExportSettings.State state, String text) {
@@ -148,7 +219,7 @@ public final class HealthExportWorker extends Worker {
 
     private static boolean moved(ExportSettings settings, String destination, long revision) {
         if (settings.sameDestination(destination, revision)) return false;
-        settings.setResyncPending(true);
+        settings.requestSync();
         return true;
     }
 
@@ -158,19 +229,22 @@ public final class HealthExportWorker extends Worker {
         return ZoneId.of(timezone);
     }
 
-    private Result sync(Context context, ExportSettings settings, ExportDatabase db, ZoneId zone,
-                        String destination, long revision) throws Exception {
-        long deadline = System.currentTimeMillis() + SYNC_BUDGET_MS;
+    private static Outcome sync(Context context, ExportSettings settings, ExportDatabase db, ZoneId zone,
+                                String destination, long revision, long overallDeadline, BooleanSupplier stopRequested) throws Exception {
+        // Leave a fixed reserve for the final, non-cancellable SAF copy.
+        long processingDeadline = overallDeadline - COPY_RESERVE_MS;
         progress(settings, destination, revision, ExportSettings.State.READING, "Reading Health Connect changes.");
         try (HealthExportReader reader = new HealthExportReader(context, zone)) {
-            if (!reader.collect(db, deadline, () -> stopped(settings) || !settings.sameDestination(destination, revision))) {
-                if (moved(settings, destination, revision)) return Result.success();
-                if (stopped(settings)) return Result.success();
+            long remaining = Math.max(0, processingDeadline - SystemClock.elapsedRealtime());
+            long readerDeadline = System.currentTimeMillis() + remaining;
+            if (!reader.collect(db, readerDeadline, () -> stopped(settings, stopRequested) || !settings.sameDestination(destination, revision))) {
+                if (moved(settings, destination, revision)) return Outcome.SUCCESS;
+                if (stopped(settings, stopRequested)) return Outcome.SUCCESS;
                 progress(settings, destination, revision, ExportSettings.State.RETRY_PENDING, "History import in progress; the next run will continue automatically.");
-                return Result.retry();
+                return Outcome.RETRY;
             }
-            if (moved(settings, destination, revision)) return Result.success();
-            zeppCloud(db, settings, zone);
+            if (moved(settings, destination, revision)) return Outcome.SUCCESS;
+            zeppCloud(context, db, settings, zone);
             LocalDate today = LocalDate.now(zone);
             db.dirtyDate(today);
             db.dirtyDate(today.minusDays(1));
@@ -189,8 +263,8 @@ public final class HealthExportWorker extends Worker {
             var sessions = db.exercises();
             var workoutRows = new ArrayList<Map<String, Object>>();
             for (var session : sessions) {
-                if (stopped(settings) || System.currentTimeMillis() > deadline) return Result.retry();
-                if (moved(settings, destination, revision)) return Result.success();
+                if (expired(processingDeadline, stopRequested)) return Outcome.RETRY;
+                if (moved(settings, destination, revision)) return Outcome.SUCCESS;
                 var row = db.workout(session.id);
                 if (row == null) {
                     row = reader.workout(session, timestamp);
@@ -204,8 +278,8 @@ public final class HealthExportWorker extends Worker {
             var workoutIndex = WorkoutExport.index(workoutRows, zone);
             progress(settings, destination, revision, ExportSettings.State.PREPARING, "Preparing daily, weekly and workout history.");
             for (LocalDate date : db.unpreparedDates()) {
-                if (stopped(settings) || System.currentTimeMillis() > deadline) return Result.retry();
-                if (moved(settings, destination, revision)) return Result.success();
+                if (expired(processingDeadline, stopRequested)) return Outcome.RETRY;
+                if (moved(settings, destination, revision)) return Outcome.SUCCESS;
                 var parts = db.parts(date);
                 var activity = reader.activity(date);
                 for (String source : reader.activitySources()) parts.add(new ExportTables.Part("activity", source, 0, Map.of()));
@@ -214,8 +288,8 @@ public final class HealthExportWorker extends Worker {
                 db.daily(date, day);
                 db.prepared(date);
             }
-            if (stopped(settings)) return Result.success();
-            if (moved(settings, destination, revision)) return Result.success();
+            if (expired(processingDeadline, stopRequested)) return Outcome.RETRY;
+            if (moved(settings, destination, revision)) return Outcome.SUCCESS;
             progress(settings, destination, revision, ExportSettings.State.WRITING, "Updating health file.");
             // Build and validate the complete workbook in an app-private temp file first, streaming
             // rows to the ZIP, then copy it to the SAF document only after generation succeeds.
@@ -224,28 +298,39 @@ public final class HealthExportWorker extends Worker {
                 temp = File.createTempFile("health-export-", ".xlsx", context.getCacheDir());
                 try (OutputStream output = new BufferedOutputStream(new FileOutputStream(temp))) {
                     LocalWorkbook.write(db, zone, timestamp, output,
-                            () -> stopped(settings) || System.currentTimeMillis() > deadline || !settings.sameDestination(destination, revision));
+                            () -> stopped(settings, stopRequested) || SystemClock.elapsedRealtime() > processingDeadline || !settings.sameDestination(destination, revision));
                 } catch (InterruptedException interrupted) {
-                    if (moved(settings, destination, revision)) return Result.success();
-                    if (stopped(settings)) return Result.success();
-                    return Result.retry();
+                    if (moved(settings, destination, revision)) return Outcome.SUCCESS;
+                    if (stopped(settings, stopRequested)) return Outcome.SUCCESS;
+                    return Outcome.RETRY;
                 }
-                if (moved(settings, destination, revision)) return Result.success();
-                if (stopped(settings)) return Result.success();
+                if (moved(settings, destination, revision)) return Outcome.SUCCESS;
+                if (stopped(settings, stopRequested)) return Outcome.SUCCESS;
                 verifyWorkbook(temp);
-                ExportFile.writeFile(context, Uri.parse(destination), temp);
+                // Final phase: destination replacement (ExportFile.accept) blocks on the same lock
+                // off the UI thread. Once the copy starts it is allowed to finish and is
+                // acknowledged atomically with respect to a new destination, because aborting a
+                // destructive replacement midway has no recovery advantage.
+                synchronized (DESTINATION_LOCK) {
+                    if (moved(settings, destination, revision)) return Outcome.SUCCESS;
+                    ExportFile.writeFile(context, Uri.parse(destination), temp);
+                    String completed = Instant.now().toString();
+                    db.commitExport(completed);
+                    settings.success(completed);
+                }
+                return Outcome.SUCCESS;
             } finally {
                 if (temp != null && temp.exists() && !temp.delete()) temp.deleteOnExit();
             }
-            if (stopped(settings)) return Result.success();
-            if (moved(settings, destination, revision)) return Result.success();
-            // Only acknowledge the Health Connect cursor after the file write succeeded.
-            String completed = Instant.now().toString();
-            db.commitExport(completed);
-            if (settings.sameDestination(destination, revision)) settings.success(completed);
-            else settings.setResyncPending(true);
-            return Result.success();
         }
+    }
+
+    private static boolean stopped(ExportSettings settings, BooleanSupplier stopRequested) {
+        return stopRequested.getAsBoolean() || !settings.enabled();
+    }
+
+    private static boolean expired(long processingDeadline, BooleanSupplier stopRequested) {
+        return stopRequested.getAsBoolean() || SystemClock.elapsedRealtime() > processingDeadline;
     }
 
     private static void verifyWorkbook(File workbook) throws IOException {
@@ -259,8 +344,8 @@ public final class HealthExportWorker extends Worker {
     }
 
     /** Zepp writes sleep to Health Connect a day late. The cloud copy keeps the latest night current. */
-    private void zeppCloud(ExportDatabase db, ExportSettings settings, ZoneId zone) {
-        var store = new ZeppSessionStore(getApplicationContext());
+    private static void zeppCloud(Context context, ExportDatabase db, ExportSettings settings, ZoneId zone) {
+        var store = new ZeppSessionStore(context);
         var session = store.load();
         if (session == null) return;
         try {

@@ -70,24 +70,22 @@ final class ExportFile {
 
     static boolean isHealthBridgeWorkbook(InputStream raw) {
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
-            boolean coreCreator = false;
-            boolean daily = false, weekly = false, measurements = false, workouts = false, readMe = false;
             ZipEntry entry;
             int entries = 0;
             while ((entry = zip.getNextEntry()) != null && entries++ < 64) {
                 String name = entry.getName();
                 if ("docProps/core.xml".equals(name)) {
-                    coreCreator = readLimited(zip, 16384).contains("Health Bridge");
+                    // Health Bridge writes core.xml before workbook.xml, so generated workbooks
+                    // are identified after reading only a few small entries.
+                    if (readLimited(zip, 16384).contains("Health Bridge")) return true;
                 } else if ("xl/workbook.xml".equals(name)) {
                     String xml = readLimited(zip, 65536);
-                    daily = xml.contains("name=\"Daily\"");
-                    weekly = xml.contains("name=\"Weekly\"");
-                    measurements = xml.contains("name=\"Measurements\"");
-                    workouts = xml.contains("name=\"Workouts\"");
-                    readMe = xml.contains("name=\"Read Me\"");
+                    return xml.contains("name=\"Daily\"") && xml.contains("name=\"Weekly\"")
+                            && xml.contains("name=\"Measurements\"") && xml.contains("name=\"Workouts\"")
+                            && xml.contains("name=\"Read Me\"");
                 }
             }
-            return coreCreator || (daily && weekly && measurements && workouts && readMe);
+            return false;
         } catch (Exception error) {
             return false;
         }
@@ -109,12 +107,13 @@ final class ExportFile {
     /**
      * Takes persistable read and write access, updates prefs and releases the
      * previous document. No document content is opened or modified here.
+     * Call this off the UI thread: replacement is serialized with the worker's
+     * final write/acknowledgement phase.
      */
     static void accept(Context context, Uri uri) {
         if (uri == null) throw new IllegalArgumentException("No file selected");
         ContentResolver resolver = context.getContentResolver();
         var settings = new ExportSettings(context);
-        String previous = settings.localUri();
         try {
             resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         } catch (SecurityException | UnsupportedOperationException error) {
@@ -124,8 +123,11 @@ final class ExportFile {
             throw new IllegalStateException("This location cannot keep write access for sync. Choose Documents or Downloads instead.");
         }
         String name = displayName(context, uri);
-        settings.setLocalFile(uri.toString(), name);
-        if (!previous.isEmpty() && !previous.equals(uri.toString())) release(resolver, Uri.parse(previous));
+        synchronized (HealthExportWorker.DESTINATION_LOCK) {
+            String previous = settings.localUri();
+            settings.setLocalFile(uri.toString(), name);
+            if (!previous.isEmpty() && !previous.equals(uri.toString())) release(resolver, Uri.parse(previous));
+        }
     }
 
     static boolean persistedWrite(Context context, Uri uri) {
