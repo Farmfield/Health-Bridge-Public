@@ -1,3 +1,8 @@
+Health Bridge 1.0.4 - app name
+
+- The installed app, screen footers and workbook metadata now use Health Bridge.
+- The Android package ID and signing key stay the same for in-place updates.
+
 Health Bridge Public 1.0.3 - export reliability
 
 - Manual sync retries reuse the original request until a pass succeeds.

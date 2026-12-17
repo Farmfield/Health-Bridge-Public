@@ -55,6 +55,7 @@ if (!$apksigner) { throw 'apksigner was not found in the Android build tools.' }
 $badgingOutput = & $aapt dump badging $apkPath 2>&1
 if ($LASTEXITCODE -ne 0) { throw "aapt could not read the APK: $($badgingOutput -join ' ')" }
 $badging = ($badgingOutput | ForEach-Object { "$_" }) -join "`n"
+if ($badging -cnotmatch "(?m)^application-label:'Health Bridge'\r?$") { throw 'Expected the installed app name to be Health Bridge.' }
 $identityPattern = "package: name='$([regex]::Escape($Package))' versionCode='$versionCode' versionName='$([regex]::Escape($versionName))'"
 if ($badging -notmatch $identityPattern) { throw "APK identity or version does not match the project. Expected: package: name='$Package' versionCode='$versionCode' versionName='$versionName'" }
 if ($badging -notmatch "sdkVersion:'34'") { throw 'Unexpected minimum Android SDK (expected 34 / Android 14).' }

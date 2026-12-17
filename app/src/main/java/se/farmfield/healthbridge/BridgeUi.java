@@ -298,7 +298,7 @@ final class BridgeUi {
     }
 
     static void footer(Activity activity, LinearLayout parent) {
-        SharedUi.footer(activity, parent, "HEALTH BRIDGE PUBLIC  \u00b7  " + BuildConfig.VERSION_NAME);
+        SharedUi.footer(activity, parent, "HEALTH BRIDGE  \u00b7  " + BuildConfig.VERSION_NAME);
     }
 
     static void styleDialog(android.app.AlertDialog dialog) {

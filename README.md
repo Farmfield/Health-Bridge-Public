@@ -3,12 +3,12 @@
 Open-source Android companion for the Amazfit watch apps **Food Log**, **Health Overview** and **BP Registry**.
 
 - **Package:** `se.farmfield.healthbridge.public`
-- **App label:** Health Bridge Public
-- **Version:** 1.0.3 (versionCode 4)
+- **App label:** Health Bridge
+- **Version:** 1.0.4 (versionCode 5)
 - **Requires:** Android 14+ (API 34) with Health Connect
 - **Binary:** universal pure-Java APK, no native libraries, no ABI splits, no Google Play services dependency
 
-Health Bridge Public keeps a watch-to-phone relay on the phone's loopback interface so watch apps can send meal entries into Health Connect nutrition records. It also reads Health Connect data into a local spreadsheet file that you choose on the phone, can fill in last night's sleep from Zepp Cloud, and offers optional ChatGPT meal drafts.
+Health Bridge keeps a watch-to-phone relay on the phone's loopback interface so watch apps can send meal entries into Health Connect nutrition records. It also reads Health Connect data into a local spreadsheet file that you choose on the phone, can fill in last night's sleep from Zepp Cloud, and offers optional ChatGPT meal drafts.
 
 This is the public, open-source edition. It has **no cloud backend and no Google Drive/Sheets integration**. Health data is written only to a local `.xlsx` file on the phone and to Health Connect. The only network requests are the ones you enable: the optional Zepp Cloud sign-in/sleep fetch and the optional ChatGPT meal-draft flow, both using your own account.
 
@@ -39,7 +39,7 @@ Use [Issues](https://github.com/Farmfield/Health-Bridge-Public/issues) to report
 
 ### Release signing
 
-- **1.0.1 and later** are signed with a persistent release key held by the maintainer and supplied to CI through encrypted GitHub Actions repository secrets (`HEALTH_BRIDGE_KEYSTORE_BASE64`, `HEALTH_BRIDGE_KEYSTORE_PASSWORD`, `HEALTH_BRIDGE_KEY_ALIAS`, `HEALTH_BRIDGE_KEY_PASSWORD`, `HEALTH_BRIDGE_SIGNER_SHA256`). The release workflow refuses to build if any signing secret is missing or malformed and runs the APK verifier with `-RequireExpectedSigner`, rejecting any APK whose signing certificate does not match the 64-hex `HEALTH_BRIDGE_SIGNER_SHA256`. **1.0.3** updates an installed **1.0.1 or 1.0.2** in place, keeping local history, food catalog, pairing token, sessions and file access (the export database migrates automatically from version 1 to version 2).
+- **1.0.1 and later** are signed with a persistent release key held by the maintainer and supplied to CI through encrypted GitHub Actions repository secrets (`HEALTH_BRIDGE_KEYSTORE_BASE64`, `HEALTH_BRIDGE_KEYSTORE_PASSWORD`, `HEALTH_BRIDGE_KEY_ALIAS`, `HEALTH_BRIDGE_KEY_PASSWORD`, `HEALTH_BRIDGE_SIGNER_SHA256`). The release workflow refuses to build if any signing secret is missing or malformed and runs the APK verifier with `-RequireExpectedSigner`, rejecting any APK whose signing certificate does not match the 64-hex `HEALTH_BRIDGE_SIGNER_SHA256`. **1.0.4** updates versions **1.0.1 through 1.0.3** in place, keeping local history, food catalog, pairing token, sessions and file access (the export database migrates automatically from version 1 to version 2).
 - **1.0.0** was debug-signed with a per-run key and cannot be updated in place; uninstall the 1.0.0 copy once before installing 1.0.1 or later.
 - Debug builds (`:app:assembleDebug`) remain signed with the developer's local debug keystore and are for development only.
 
@@ -73,11 +73,11 @@ Set the same four signing environment variables used by the release workflow (`H
 
 ### Watch relay port override
 
-`app/build.gradle.kts` reads the relay port from `pairing.local.json` when present, otherwise from the committed `pairing.local.example.json` (`{"port": 52841}`). No token is read from these files or embedded in the app. Create `pairing.local.json` only if your watch apps use a different port. The matching watch-side values live in your watch app's helper config (`HELPER_TOKEN` must be the token shown in Health Bridge Public Settings, `HELPER_PORT` is 52841).
+`app/build.gradle.kts` reads the relay port from `pairing.local.json` when present, otherwise from the committed `pairing.local.example.json` (`{"port": 52841}`). No token is read from these files or embedded in the app. Create `pairing.local.json` only if your watch apps use a different port. The matching watch-side values live in your watch app's helper config (`HELPER_TOKEN` must be the token shown in Health Bridge Settings, `HELPER_PORT` is 52841).
 
 ## Pairing with the watch apps
 
-1. Open **Settings → Watch pairing** in Health Bridge Public.
+1. Open **Settings → Watch pairing** in Health Bridge.
 2. Copy the 64-character token (clipboard marks it sensitive) and enter it in the watch app's helper config as `HELPER_TOKEN` (port `52841`).
 3. Keep the relay enabled (**Settings → Restart watch connection**).
 4. **Generate new token** replaces the token and restarts the relay; update the watch app with the new value afterwards. If the token cannot be saved, the app reports the failure and keeps the previous token active.
@@ -86,12 +86,12 @@ The token is random per install (generated with `SecureRandom`), stored in app-p
 
 ### Running next to the private edition
 
-Both editions can be installed together, but both default to relay port `52841` on loopback. Only one relay can bind that port at a time. If the port is occupied, Health Bridge Public shows **Port 52841 in use** in its notification and keeps retrying; stop the watch connection in the other app (or build one with a different port) before using this relay.
+Both editions can be installed together, but both default to relay port `52841` on loopback. Only one relay can bind that port at a time. If the port is occupied, Health Bridge shows **Port 52841 in use** in its notification and keeps retrying; stop the watch connection in the other app (or build one with a different port) before using this relay.
 
 ## Privacy and data handling
 
 - **No Health Bridge server, no analytics, no ads, no tracking.**
-- **Local health file:** stays wherever you save it on the phone. Health Bridge Public only reads/writes the one document URI you picked, using a persisted Storage Access Framework permission. The file picker requests local-only storage (`EXTRA_LOCAL_ONLY`), so cloud document providers are hidden where the picker supports it; no app can guarantee that a local folder is not synced by another app, so avoid choosing a folder another sync app manages. Uninstalling the app removes its local database and preferences; your exported file remains where you saved it.
+- **Local health file:** stays wherever you save it on the phone. Health Bridge only reads/writes the one document URI you picked, using a persisted Storage Access Framework permission. The file picker requests local-only storage (`EXTRA_LOCAL_ONLY`), so cloud document providers are hidden where the picker supports it; no app can guarantee that a local folder is not synced by another app, so avoid choosing a folder another sync app manages. Uninstalling the app removes its local database and preferences; your exported file remains where you saved it.
 - **Health Connect:** used only for the categories you grant. Export access covers read permissions for the export categories, background access and history where the device's Health Connect version supports them.
   - Full history (about three months on first import) and background reads require Health Connect with Android U extension 13 or newer. On Android 14 builds with an older Health Connect module those two permissions do not exist; the app omits them, imports the available 30 days instead, tells you about the limitation, skips hourly background reads, and refreshes with lifecycle-aware foreground sync while Health Bridge is open. It never stays stuck on missing permissions that cannot be granted.
 - **Zepp Cloud (optional):** talks only to Zepp's HTTPS endpoints using the email/password/country you enter. The password is used for the login request and never stored; the session token is encrypted with an Android Keystore AES-GCM key. Once connected, the scheduled hourly sync fetches the last 7 days in the background, so this is a recurring background request until you disconnect Zepp Cloud or pause export. Logging out clears it. This integration is unofficial and may stop working if Zepp changes its service.

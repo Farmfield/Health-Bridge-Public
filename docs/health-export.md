@@ -1,6 +1,6 @@
 # Local health file: workbook layout and sync
 
-Health Bridge Public keeps a durable local mirror of your Health Connect
+Health Bridge keeps a durable local mirror of your Health Connect
 history and rewrites **one local spreadsheet file** that you choose on the
 phone. Health Bridge itself uploads nothing. The Google Drive / Google Sheets
 export from the private build is intentionally absent.
