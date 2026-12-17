@@ -11,6 +11,27 @@ final class ExportSettings {
     private static final String STATE_KEY = "export_state";
     final SharedPreferences prefs;
 
+    enum Mode {
+        HOURLY("Hourly sync on", "Hourly sync off", "Pause hourly sync", "Resume hourly sync",
+                "Syncs roughly hourly on this phone. Android may adjust the timing to save battery."),
+        FOREGROUND("Sync while app is open", "Sync paused", "Pause sync", "Resume sync",
+                "Keep Health Bridge open to finish syncing. This device cannot read health data in the background.");
+
+        final String active, inactive, pause, resume, description;
+        Mode(String active, String inactive, String pause, String resume, String description) {
+            this.active = active;
+            this.inactive = inactive;
+            this.pause = pause;
+            this.resume = resume;
+            this.description = description;
+        }
+        String label(boolean enabled) { return enabled ? active : inactive; }
+    }
+
+    static Mode mode(Context context) {
+        return HealthExportReader.supportsBackground(context) ? Mode.HOURLY : Mode.FOREGROUND;
+    }
+
     ExportSettings(Context context) {
         prefs = context.getApplicationContext().getSharedPreferences("health_export", Context.MODE_PRIVATE);
     }
@@ -79,7 +100,14 @@ final class ExportSettings {
     }
 
     String status() {
-        return prefs.getString("status", "No health file chosen yet.");
+        // Old versions persisted scheduling details even on foreground-only devices.
+        String text = prefs.getString("status", "No health file chosen yet.");
+        return switch (text) {
+            case "Up to date. Hourly export is enabled." -> "Up to date.";
+            case "Hourly export paused. Update health file or Resume hourly sync to continue." -> "Sync paused.";
+            case "Hourly sync on. The next sync will update the health file." -> "Sync queued.";
+            default -> text;
+        };
     }
 
     State state() {
@@ -104,14 +132,14 @@ final class ExportSettings {
     void success(String completedAt) {
         prefs.edit().putString("last_success", completedAt)
                 .putString(STATE_KEY, State.SUCCESS.name())
-                .putString("status", "Up to date. Hourly export is enabled.")
+                .putString("status", "Up to date.")
                 .apply();
     }
 
     void pause() {
         prefs.edit().putBoolean("enabled", false)
                 .putString(STATE_KEY, State.PAUSED.name())
-                .putString("status", "Hourly export paused. Update health file or Resume hourly sync to continue.")
+                .putString("status", "Sync paused.")
                 .apply();
     }
 

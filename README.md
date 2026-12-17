@@ -4,13 +4,19 @@ Open-source Android companion for the Amazfit watch apps **Food Log**, **Health 
 
 - **Package:** `se.farmfield.healthbridge.public`
 - **App label:** Health Bridge Public
-- **Version:** 1.0.2 (versionCode 3)
+- **Version:** 1.0.3 (versionCode 4)
 - **Requires:** Android 14+ (API 34) with Health Connect
 - **Binary:** universal pure-Java APK, no native libraries, no ABI splits, no Google Play services dependency
 
 Health Bridge Public keeps a watch-to-phone relay on the phone's loopback interface so watch apps can send meal entries into Health Connect nutrition records. It also reads Health Connect data into a local spreadsheet file that you choose on the phone, can fill in last night's sleep from Zepp Cloud, and offers optional ChatGPT meal drafts.
 
 This is the public, open-source edition. It has **no cloud backend and no Google Drive/Sheets integration**. Health data is written only to a local `.xlsx` file on the phone and to Health Connect. The only network requests are the ones you enable: the optional Zepp Cloud sign-in/sleep fetch and the optional ChatGPT meal-draft flow, both using your own account.
+
+## Project maintenance
+
+Farmfield-VFX maintains the official app and releases. You’re welcome to clone the repository, build the app, and develop your own fork under the [MIT license](LICENSE). This repository does not accept pull requests.
+
+Use [Issues](https://github.com/Farmfield/Health-Bridge-Public/issues) to report bugs. Please leave out personal health data, pairing tokens, and account details.
 
 ## Features
 
@@ -33,7 +39,7 @@ This is the public, open-source edition. It has **no cloud backend and no Google
 
 ### Release signing
 
-- **1.0.1 and later** are signed with a persistent release key held by the maintainer and stored only as encrypted GitHub Actions repository secrets (`HEALTH_BRIDGE_KEYSTORE_BASE64`, `HEALTH_BRIDGE_KEYSTORE_PASSWORD`, `HEALTH_BRIDGE_KEY_ALIAS`, `HEALTH_BRIDGE_KEY_PASSWORD`, `HEALTH_BRIDGE_SIGNER_SHA256`). The release workflow refuses to build if any signing secret is missing or malformed and runs the APK verifier with `-RequireExpectedSigner`, rejecting any APK whose signing certificate does not match the 64-hex `HEALTH_BRIDGE_SIGNER_SHA256`. **1.0.2** updates an installed **1.0.1** in place, keeping local history, food catalog, pairing token, sessions and file access (the export database migrates automatically from version 1 to version 2).
+- **1.0.1 and later** are signed with a persistent release key held by the maintainer and supplied to CI through encrypted GitHub Actions repository secrets (`HEALTH_BRIDGE_KEYSTORE_BASE64`, `HEALTH_BRIDGE_KEYSTORE_PASSWORD`, `HEALTH_BRIDGE_KEY_ALIAS`, `HEALTH_BRIDGE_KEY_PASSWORD`, `HEALTH_BRIDGE_SIGNER_SHA256`). The release workflow refuses to build if any signing secret is missing or malformed and runs the APK verifier with `-RequireExpectedSigner`, rejecting any APK whose signing certificate does not match the 64-hex `HEALTH_BRIDGE_SIGNER_SHA256`. **1.0.3** updates an installed **1.0.1 or 1.0.2** in place, keeping local history, food catalog, pairing token, sessions and file access (the export database migrates automatically from version 1 to version 2).
 - **1.0.0** was debug-signed with a per-run key and cannot be updated in place; uninstall the 1.0.0 copy once before installing 1.0.1 or later.
 - Debug builds (`:app:assembleDebug`) remain signed with the developer's local debug keystore and are for development only.
 

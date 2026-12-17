@@ -84,7 +84,9 @@ final class ExportDatabase extends SQLiteOpenHelper {
             for(var record:records)upsert(db,record,generation,workoutDates);
             for(String id:deleted)remove(db,id,workoutDates);
             invalidateWorkouts(db,workoutDates);
-            reconcileCloudSleep(db,workoutDates);
+            // Full scans reconcile once, after stale Health Connect records have been removed.
+            if(scanType==null && records.stream().anyMatch(r -> "sleep".equals(r.type) && ZeppSleep.SOURCE.equals(r.source)))
+                reconcileCloudSleep(db,workoutDates);
             if(pendingToken!=null)meta("pending_token",pendingToken);
             if(scanType!=null){meta("scan_type",scanType);meta("scan_page",scanPage);}
             db.setTransactionSuccessful();
@@ -159,12 +161,13 @@ final class ExportDatabase extends SQLiteOpenHelper {
         }
         return false;
     }
-    void finishScan(String generation,Instant accessibleStart) {
+    void finishScan(String generation,Instant accessibleStart) throws JSONException {
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
             var removed=new ArrayList<String>();try(Cursor c=db.rawQuery("SELECT id FROM records WHERE generation<>? AND start_ms>=? AND id NOT LIKE 'zepp-cloud:%'",new String[]{generation,String.valueOf(accessibleStart.toEpochMilli())})){while(c.moveToNext())removed.add(c.getString(0));}
             Set<String> workoutDates=new HashSet<>();
             for(String id:removed)remove(db,id,workoutDates);
             invalidateWorkouts(db,workoutDates);
+            reconcileCloudSleep(db,workoutDates);
             meta("pending_token",getMeta("scan_token",""));meta("scan_generation",null);meta("scan_type",null);meta("scan_page",null);meta("scan_token",null);
             db.setTransactionSuccessful();
         }finally{db.endTransaction();}

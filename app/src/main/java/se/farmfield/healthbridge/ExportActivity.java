@@ -103,15 +103,16 @@ public final class ExportActivity extends Activity {
         LinearLayout options = BridgeUi.disclosure(this, access, "Manage connections");
         button(options, "Health Connect permissions", this::manageHealthAccess);
         button(options, "Run setup guide", () -> startActivity(new Intent(this, OnboardingActivity.class)));
-        button(options, "Pause hourly sync", () -> {
+        var mode = ExportSettings.mode(this);
+        button(options, mode.pause, () -> {
             HealthExportWorker.pause(this);
             refresh();
         });
-        button(options, "Resume hourly sync", this::resumeHourly);
+        button(options, mode.resume, this::updateNow);
 
         BridgeUi.gap(this, layout, 4);
         BridgeUi.text(this, layout,
-                "Syncs roughly hourly on this phone. Android may adjust the timing to save battery. The local file needs no internet.",
+                mode.description + " The local file needs no internet.",
                 12, BridgeUi.MUTED, false);
         BridgeUi.footer(this, layout);
         refresh();
@@ -132,19 +133,6 @@ public final class ExportActivity extends Activity {
         }
         settings.enabled(true);
         settings.update(ExportSettings.State.QUEUED, "Sync queued.");
-        HealthExportWorker.schedule(this);
-        HealthExportWorker.now(this);
-        refresh();
-    }
-
-    private void resumeHourly() {
-        if (settings.localUri().isEmpty()) {
-            settings.status("Choose a health file first.");
-            refresh();
-            return;
-        }
-        settings.enabled(true);
-        settings.update(ExportSettings.State.QUEUED, "Hourly sync on. The next sync will update the health file.");
         HealthExportWorker.schedule(this);
         HealthExportWorker.now(this);
         refresh();
@@ -187,27 +175,10 @@ public final class ExportActivity extends Activity {
     }
 
     private void acceptFile(Uri uri) {
-        // Destination replacement coordinates with the worker's final write/ack phase, so it
-        // must never block the UI thread.
-        tasks.execute(() -> {
-            String failure = null;
-            try {
-                ExportFile.accept(this, uri);
-            } catch (RuntimeException error) {
-                failure = error.getMessage() == null ? "That file could not be used. Choose another location." : error.getMessage();
-            }
-            String error = failure;
-            runOnUiThread(() -> {
-                if (isDestroyed()) return;
-                if (error != null) {
-                    settings.status(error);
-                } else {
-                    settings.enabled(true);
-                    HealthExportWorker.schedule(this);
-                    HealthExportWorker.now(this);
-                }
-                refresh();
-            });
+        ExportFile.select(this, uri, error -> {
+            if (isDestroyed() || isFinishing()) return;
+            if (error != null) settings.status(error);
+            refresh();
         });
     }
 
@@ -342,7 +313,8 @@ public final class ExportActivity extends Activity {
         stateTitle.setTextColor(upToDate ? BridgeUi.GREEN : trouble || missing > 0 ? BridgeUi.AMBER : BridgeUi.INK);
         fileTitle.setText(hasFile ? settings.localName() : "No health file chosen");
         fileTitle.setTextColor(upToDate ? BridgeUi.GREEN : BridgeUi.INK);
-        status.setText(when + "\n" + (enabled ? "Hourly sync on" : "Hourly sync off") + "\n\n" + settings.status());
+        String syncLabel = ExportSettings.mode(this).label(enabled);
+        status.setText(when + "\n" + syncLabel + "\n\n" + settings.status());
         openButton.setEnabled(hasFile);
         openButton.setAlpha(hasFile ? 1f : 0.38f);
         zeppConnected = new ZeppSessionStore(this).connected();
@@ -351,7 +323,7 @@ public final class ExportActivity extends Activity {
         zeppStatus.setText(settings.zeppStatus());
         String compatibility = HealthExportReader.compatibilityNote(this);
         accessLabel.setText("Health Connect  \u00b7  " + (missing == 0 ? "Access granted" : missing + " permissions needed")
-                + "\nHealth file  \u00b7  " + (hasFile ? settings.localName() : "not chosen") + " (" + (enabled ? "hourly sync on" : "paused") + ")"
+                + "\nHealth file  \u00b7  " + (hasFile ? settings.localName() : "not chosen") + " (" + (enabled ? syncLabel : "paused") + ")"
                 + "\nZepp Cloud  \u00b7  " + (zeppConnected ? "connected" : "not connected")
                 + (compatibility.isEmpty() ? "" : "\n" + compatibility));
         if (upToDate && !wasUpToDate) requestSummary(true);

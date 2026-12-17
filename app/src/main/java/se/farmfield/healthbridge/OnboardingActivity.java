@@ -170,27 +170,10 @@ public final class OnboardingActivity extends Activity {
     }
 
     private void acceptOnboardingFile(Uri uri) {
-        // Destination replacement can wait for a running export's final write; keep it off the UI thread.
-        tasks.execute(() -> {
-            String failure = null;
-            try {
-                ExportFile.accept(this, uri);
-            } catch (RuntimeException error) {
-                failure = error.getMessage() == null ? "That file could not be used. Choose another location." : error.getMessage();
-            }
-            String error = failure;
-            runOnUiThread(() -> {
-                if (isDestroyed()) return;
-                if (error != null) {
-                    fileError = error;
-                } else {
-                    settings.enabled(true);
-                    fileError = null;
-                    HealthExportWorker.schedule(this);
-                    HealthExportWorker.now(this);
-                }
-                refresh();
-            });
+        ExportFile.select(this, uri, error -> {
+            if (isDestroyed() || isFinishing()) return;
+            fileError = error;
+            refresh();
         });
     }
 
@@ -339,7 +322,7 @@ public final class OnboardingActivity extends Activity {
             fileNote.setText(fileError);
             fileNote.setTextColor(BridgeUi.AMBER);
         } else if (hasFile) {
-            fileNote.setText("Hourly sync " + (settings.enabled() ? "on" : "paused") + ". You can replace the file later in Health Export.");
+            fileNote.setText(ExportSettings.mode(this).label(settings.enabled()) + ". You can replace the file later in Health Export.");
             fileNote.setTextColor(BridgeUi.MUTED);
         } else {
             fileNote.setText("Keep the file in Documents or Downloads so sync can always find it.");

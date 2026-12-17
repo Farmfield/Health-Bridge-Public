@@ -38,6 +38,26 @@ final class ExportFile {
 
     private ExportFile() {}
 
+    // File acceptance must outlive the selecting activity, including rotation and navigation.
+    private static final java.util.concurrent.ExecutorService SELECTION =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    static void select(Context context, Uri uri, java.util.function.Consumer<String> onResult) {
+        Context app = context.getApplicationContext();
+        android.os.Handler main = new android.os.Handler(app.getMainLooper());
+        SELECTION.execute(() -> {
+            try {
+                accept(app, uri);
+                HealthExportWorker.schedule(app);
+                HealthExportWorker.now(app);
+                main.post(() -> onResult.accept(null));
+            } catch (RuntimeException error) {
+                String message = error.getMessage() == null ? "That file could not be used. Choose another location." : error.getMessage();
+                main.post(() -> onResult.accept(message));
+            }
+        });
+    }
+
     static Intent createIntent() {
         return new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
@@ -200,8 +220,8 @@ final class ExportFile {
 
     /** Replaces the document contents by streaming a complete, validated temporary workbook file. */
     static void writeFile(Context context, Uri uri, File source) throws IOException {
-        try (OutputStream output = openForReplace(context.getContentResolver(), uri);
-             InputStream input = new FileInputStream(source)) {
+        try (InputStream input = new FileInputStream(source);
+             OutputStream output = openForReplace(context.getContentResolver(), uri)) {
             byte[] buffer = new byte[65536];
             int read;
             while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);

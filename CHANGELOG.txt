@@ -1,3 +1,13 @@
+Health Bridge Public 1.0.3 - export reliability
+
+- Manual sync retries reuse the original request until a pass succeeds.
+- Devices without background reads show foreground sync controls and status.
+- The final workbook copy checks for pause, cancellation and remaining time
+  after acquiring the destination lock. It opens the source before the target.
+- Choosing a file schedules sync even if the selecting screen closes.
+- Zepp sleep reconciliation runs for relevant changes and once at the end of
+  a full scan, avoiding repeated lookups for unrelated health records.
+
 Health Bridge Public 1.0.2 - concurrency, database v2 and compatibility hardening
 
 Synchronization and lifecycle

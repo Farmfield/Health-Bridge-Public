@@ -221,7 +221,7 @@ public class ExportFileTest {
         assertTrue(reopened.enabled());
         assertEquals("History.xlsx", reopened.localName());
         assertEquals(ExportSettings.State.SUCCESS, reopened.state());
-        assertEquals("Up to date. Hourly export is enabled.", reopened.status());
+        assertEquals("Up to date.", reopened.status());
         assertEquals("someone@example.com", reopened.zeppEmail());
         assertEquals("SE", reopened.zeppCountry());
         assertEquals("Connected.", reopened.zeppStatus());

@@ -68,8 +68,8 @@ bytes.
 
 `HealthExportWorker` runs serialized under a static lock. Sync requests carry a
 monotonic persisted generation counter: a pass snapshots the generation it
-covers and records it as handled only after acquiring the serialization lock,
-so requests made while work is running are never consumed and lost. A pass that
+covers and records it as handled only after a successful pass. A retry can
+therefore run again with the same request generation. A pass that
 finishes after a newer request was made runs another pass within the same
 overall deadline (up to three consecutive passes); when the pass limit or
 budget is reached, a follow-up WorkManager item is enqueued
@@ -85,9 +85,9 @@ insufficient.
 
 1. **Health Connect collect** (`HealthExportReader.collect`): initial resumable
    scan of the available history plus changelog deltas. Records are normalized
-   and stored in `health-export.db` (`records`, `parts`, `dirty_dates`,
-   `dirty_measurements`). Interrupted scans and deltas resume from stored
-   tokens; replaying pages is idempotent.
+   and stored in `health-export.db` (`records`, `parts`, `dirty_dates`).
+   Interrupted scans and deltas resume from stored tokens. Replaying pages
+   is idempotent.
    - The initial history window is about three months when the device defines
      `READ_HEALTH_DATA_HISTORY` (Android U extension 13 / newer Health Connect
      modules). On older Android 14 builds that permission does not exist, so it
@@ -133,8 +133,9 @@ insufficient.
    and all five worksheets. Abandoned `health-export-*.xlsx` temp files from a
    previously killed process are removed at the start of the serialized pass.
 6. **Write and acknowledge atomically with respect to destination replacement:**
-   under the shared destination lock, the current destination revision is
-   rechecked, then `ExportFile.writeFile` checks persisted write permission,
+   under the shared destination lock, the worker rechecks the destination,
+   pause and cancellation signals, and remaining time. `ExportFile.writeFile`
+   opens the temporary source file, checks persisted write permission,
    opens the document with mode `"wt"`, and streams the validated temp file
    into it. The Health Connect cursor is committed (`commitExport` moves the
    pending token to committed, clears dirty markers and the pending batch

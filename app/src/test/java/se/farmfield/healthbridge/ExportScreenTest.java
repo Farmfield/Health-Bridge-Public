@@ -43,8 +43,8 @@ public class ExportScreenTest {
         assertNotNull(OnboardingTest.find(root, "Zepp Cloud"));
         assertNotNull(OnboardingTest.find(root, "Connect Zepp"));
         assertNotNull(OnboardingTest.find(root, "Run setup guide"));
-        assertNotNull(OnboardingTest.find(root, "Pause hourly sync"));
-        assertNotNull(OnboardingTest.find(root, "Resume hourly sync"));
+        assertNotNull(OnboardingTest.find(root, ExportSettings.mode(app).pause));
+        assertNotNull(OnboardingTest.find(root, ExportSettings.mode(app).resume));
         assertNull("No Google Drive account UI", OnboardingTest.findContaining(root, "Google"));
         assertNull("No spreadsheet UI", OnboardingTest.findContaining(root, "spreadsheet in your own"));
         assertNull(OnboardingTest.findContaining(root, "Open spreadsheet"));
@@ -140,14 +140,14 @@ public class ExportScreenTest {
         View root = controller.get().findViewById(android.R.id.content);
         assertNotNull(OnboardingTest.find(root, "Health Bridge.xlsx"));
         assertNotNull(OnboardingTest.findContaining(root, "Last synced"));
-        assertNotNull(OnboardingTest.findContaining(root, "Hourly sync on"));
-        assertNotNull(OnboardingTest.findContaining(root, "Up to date. Hourly export is enabled."));
+        assertNotNull(OnboardingTest.findContaining(root, ExportSettings.mode(app).active));
+        assertNotNull(OnboardingTest.findContaining(root, "Up to date."));
         assertNotNull(OnboardingTest.find(root, "Up to date"));
 
         settings.enabled(false);
         controller.pause().resume();
         shadowOf(android.os.Looper.getMainLooper()).idle();
-        assertNotNull(OnboardingTest.findContaining(root, "Hourly sync off"));
+        assertNotNull(OnboardingTest.findContaining(root, ExportSettings.mode(app).inactive));
         assertNotNull(OnboardingTest.findContaining(root, "paused"));
         controller.pause().stop().destroy();
     }
@@ -159,6 +159,33 @@ public class ExportScreenTest {
         assertNotNull(OnboardingTest.findContaining(root, "Choose a health file first."));
         assertFalse(new ExportSettings(app).enabled());
         controller.pause().stop().destroy();
+    }
+
+    @Test public void fileAcceptanceQueuesSyncAfterScreenIsDestroyed() throws Exception {
+        var controller = Robolectric.buildActivity(ExportActivity.class).setup();
+        var uri = Uri.parse("content://docs/document/health.xlsx");
+        var settings = new ExportSettings(app);
+        synchronized (HealthExportWorker.DESTINATION_LOCK) {
+            controller.get().onActivityResult(200, android.app.Activity.RESULT_OK, new Intent().setData(uri));
+            controller.pause().stop().destroy();
+            assertTrue(settings.localUri().isEmpty());
+        }
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        while (settings.requestSyncGeneration() == 0 && System.nanoTime() < deadline) Thread.sleep(10);
+        assertEquals(uri.toString(), settings.localUri());
+        assertTrue(settings.requestSyncGeneration() > 0);
+    }
+
+    @Test public void foregroundModeAndLegacyStatusDoNotPromiseHourlySync() {
+        var mode = ExportSettings.Mode.FOREGROUND;
+        assertEquals("Sync while app is open", mode.label(true));
+        assertEquals("Sync paused", mode.label(false));
+        assertEquals("Resume sync", mode.resume);
+        assertEquals("Pause sync", mode.pause);
+        var settings = new ExportSettings(app);
+        settings.status("Up to date. Hourly export is enabled.");
+        assertEquals("Up to date.", settings.status());
+        assertEquals("Hourly sync on", ExportSettings.Mode.HOURLY.label(true));
     }
 
     private static void clickButton(View root, String label) {

@@ -126,60 +126,68 @@ public final class HealthExportWorker extends Worker {
         var settings = new ExportSettings(context);
         if (!LOCK.tryLock()) return Outcome.RETRY;
         try {
-            cleanupTempWorkbooks(context);
-            // The pass only claims its generation after acquiring the serialization lock, so a
-            // concurrent worker that failed tryLock cannot mark the request as handled.
-            settings.handledGeneration(targetGeneration);
-            var zepp = new ZeppSessionStore(context).load() != null;
-            if (!settings.enabled() && !zepp) return Outcome.SUCCESS;
-            try (ExportDatabase db = new ExportDatabase(context)) {
-                ZoneId zone = zone(db);
-                if (!settings.enabled()) {
-                    zeppCloud(context, db, settings, zone);
-                    return Outcome.SUCCESS;
-                }
-                String destination = settings.localUri();
-                if (destination.isEmpty()) { zeppCloud(context, db, settings, zone); return Outcome.FAILURE; }
-                long revision = settings.localRevision();
-                List<String> missing = HealthExportReader.missing(context);
-                if (!missing.isEmpty()) {
-                    if (settings.sameDestination(destination, revision)) {
-                        settings.update(ExportSettings.State.PERMISSION_REQUIRED, "Health Connect export access is incomplete. Allow export access in Health Export.");
-                    }
-                    return Outcome.FAILURE;
-                }
-                try {
-                    return sync(context, settings, db, zone, destination, revision, overallDeadline, stopRequested);
-                } catch (ExportFile.UnavailableException error) {
-                    return failDestination(settings, destination, revision, ExportSettings.State.FILE_UNAVAILABLE, error.getMessage(), Outcome.FAILURE);
-                } catch (InterruptedException error) {
-                    Thread.currentThread().interrupt();
-                    return Outcome.RETRY;
-                } catch (Exception error) {
-                    HealthConnectException health = healthError(error);
-                    if (health != null && health.getErrorCode() == HealthConnectException.ERROR_SECURITY) {
-                        if (!HealthExportReader.supportsBackground(context)) {
-                            return failDestination(settings, destination, revision, ExportSettings.State.FAILED,
-                                    "This device's Health Connect version does not support background reads. Keep Health Bridge open and tap Update health file to refresh.", Outcome.SUCCESS);
-                        }
-                        return failDestination(settings, destination, revision, ExportSettings.State.PERMISSION_REQUIRED,
-                                "Health Connect denied export access. Allow export access in Health Export.", Outcome.FAILURE);
-                    }
-                    if (health != null && health.getErrorCode() == HealthConnectException.ERROR_UNSUPPORTED_OPERATION
-                            && !HealthExportReader.supportsBackground(context)) {
-                        return failDestination(settings, destination, revision, ExportSettings.State.FAILED,
-                                "This device's Health Connect version does not support background reads. Keep Health Bridge open and tap Update health file to refresh.", Outcome.SUCCESS);
-                    }
-                    // No record bodies, tokens or paths in logs/UI.
-                    String message = error instanceof IOException
-                            ? "Could not write the health file. Choose the file again in Health Export if this persists."
-                            : "Export interrupted (" + error.getClass().getSimpleName() + "). Will retry; open Health Export if this persists.";
-                    return failDestination(settings, destination, revision, ExportSettings.State.RETRY_PENDING, message, Outcome.RETRY);
-                }
+            if (expired(overallDeadline - COPY_RESERVE_MS, stopRequested)) return Outcome.RETRY;
+            Outcome outcome = performPass(context, settings, overallDeadline, stopRequested);
+            // A retry reuses its original input generation. Only a finished pass may suppress it.
+            if (outcome == Outcome.SUCCESS && !stopRequested.getAsBoolean()) {
+                settings.handledGeneration(targetGeneration);
             }
+            return outcome;
         } catch (Exception error) {
             return Outcome.RETRY;
         } finally { LOCK.unlock(); }
+    }
+
+    private static Outcome performPass(Context context, ExportSettings settings, long overallDeadline,
+                                       BooleanSupplier stopRequested) throws Exception {
+        cleanupTempWorkbooks(context);
+        var zepp = new ZeppSessionStore(context).load() != null;
+        if (!settings.enabled() && !zepp) return Outcome.SUCCESS;
+        try (ExportDatabase db = new ExportDatabase(context)) {
+            ZoneId zone = zone(db);
+            if (!settings.enabled()) {
+                zeppCloud(context, db, settings, zone);
+                return Outcome.SUCCESS;
+            }
+            String destination = settings.localUri();
+            if (destination.isEmpty()) { zeppCloud(context, db, settings, zone); return Outcome.FAILURE; }
+            long revision = settings.localRevision();
+            List<String> missing = HealthExportReader.missing(context);
+            if (!missing.isEmpty()) {
+                if (settings.sameDestination(destination, revision)) {
+                    settings.update(ExportSettings.State.PERMISSION_REQUIRED, "Health Connect export access is incomplete. Allow export access in Health Export.");
+                }
+                return Outcome.FAILURE;
+            }
+            try {
+                return sync(context, settings, db, zone, destination, revision, overallDeadline, stopRequested);
+            } catch (ExportFile.UnavailableException error) {
+                return failDestination(settings, destination, revision, ExportSettings.State.FILE_UNAVAILABLE, error.getMessage(), Outcome.FAILURE);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                return Outcome.RETRY;
+            } catch (Exception error) {
+                HealthConnectException health = healthError(error);
+                if (health != null && health.getErrorCode() == HealthConnectException.ERROR_SECURITY) {
+                    if (!HealthExportReader.supportsBackground(context)) {
+                        return failDestination(settings, destination, revision, ExportSettings.State.FAILED,
+                                "This device's Health Connect version does not support background reads. Keep Health Bridge open and tap Update health file to refresh.", Outcome.SUCCESS);
+                    }
+                    return failDestination(settings, destination, revision, ExportSettings.State.PERMISSION_REQUIRED,
+                            "Health Connect denied export access. Allow export access in Health Export.", Outcome.FAILURE);
+                }
+                if (health != null && health.getErrorCode() == HealthConnectException.ERROR_UNSUPPORTED_OPERATION
+                        && !HealthExportReader.supportsBackground(context)) {
+                    return failDestination(settings, destination, revision, ExportSettings.State.FAILED,
+                            "This device's Health Connect version does not support background reads. Keep Health Bridge open and tap Update health file to refresh.", Outcome.SUCCESS);
+                }
+                // No record bodies, tokens or paths in logs/UI.
+                String message = error instanceof IOException
+                        ? "Could not write the health file. Choose the file again in Health Export if this persists."
+                        : "Export interrupted (" + error.getClass().getSimpleName() + "). Will retry; open Health Export if this persists.";
+                return failDestination(settings, destination, revision, ExportSettings.State.RETRY_PENDING, message, Outcome.RETRY);
+            }
+        }
     }
 
     /** Removes abandoned private temp workbooks left by a previously killed process. */
@@ -307,21 +315,27 @@ public final class HealthExportWorker extends Worker {
                 if (moved(settings, destination, revision)) return Outcome.SUCCESS;
                 if (stopped(settings, stopRequested)) return Outcome.SUCCESS;
                 verifyWorkbook(temp);
-                // Final phase: destination replacement (ExportFile.accept) blocks on the same lock
-                // off the UI thread. Once the copy starts it is allowed to finish and is
-                // acknowledged atomically with respect to a new destination, because aborting a
-                // destructive replacement midway has no recovery advantage.
-                synchronized (DESTINATION_LOCK) {
-                    if (moved(settings, destination, revision)) return Outcome.SUCCESS;
-                    ExportFile.writeFile(context, Uri.parse(destination), temp);
-                    String completed = Instant.now().toString();
-                    db.commitExport(completed);
-                    settings.success(completed);
-                }
-                return Outcome.SUCCESS;
+                return replaceWorkbook(context, settings, db, destination, revision, temp, processingDeadline, stopRequested);
             } finally {
                 if (temp != null && temp.exists() && !temp.delete()) temp.deleteOnExit();
             }
+        }
+    }
+
+    // File acceptance uses the same lock. Check cancellation after waiting for it, then
+    // finish the entire destructive copy and acknowledge it even if the screen closes.
+    static Outcome replaceWorkbook(Context context, ExportSettings settings, ExportDatabase db,
+                                   String destination, long revision, File temp, long processingDeadline,
+                                   BooleanSupplier stopRequested) throws IOException {
+        synchronized (DESTINATION_LOCK) {
+            if (moved(settings, destination, revision)) return Outcome.SUCCESS;
+            if (stopped(settings, stopRequested)) return Outcome.SUCCESS;
+            if (SystemClock.elapsedRealtime() >= processingDeadline) return Outcome.RETRY;
+            ExportFile.writeFile(context, Uri.parse(destination), temp);
+            String completed = Instant.now().toString();
+            db.commitExport(completed);
+            settings.success(completed);
+            return Outcome.SUCCESS;
         }
     }
 

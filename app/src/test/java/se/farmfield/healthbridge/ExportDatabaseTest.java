@@ -112,6 +112,18 @@ public class ExportDatabaseTest {
         assertNull("Cloud copy is retired regardless of age once Health Connect delivers it",db.record(cloud.id));
         assertNotNull(db.record("hc-old"));
     }
+    @Test public void fullScanReconcilesSleepOnlyAfterLastPage() throws Exception {
+        Instant start=Instant.parse("2026-09-30T23:00:00Z"),end=Instant.parse("2026-10-01T06:00:00Z");
+        var cloud=new ExportRecord("zepp-cloud:2026-10-01","sleep",ZeppSleep.SOURCE,start,end);
+        var delivered=new ExportRecord("hc-night","sleep",ZeppSleep.SOURCE,start,end);
+        db.stageCloud(List.of(cloud),Set.of(cloud.id),Set.of(),date.minusDays(7),date);
+        db.stagePage(List.of(delivered),List.of(),null,"scan","1","-1");
+        db.stagePage(List.of(food("lunch",300)),List.of(),"delta-token","delta",null,null);
+        assertNotNull(db.record(cloud.id));
+        db.finishScan("scan",Instant.EPOCH);
+        assertNull(db.record(cloud.id));
+        assertNotNull(db.record(delivered.id));
+    }
     @Test public void measurementsExcludeActivityTypesAndSummaryCountsPreparedHistory() throws Exception {
         db.stagePage(List.of(food("meal",620)),List.of(),"p1","delta",null,null);db.commitExport("t");
         var start=date.atStartOfDay(ZoneOffset.UTC).toInstant();

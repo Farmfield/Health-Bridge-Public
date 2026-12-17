@@ -263,7 +263,7 @@ public final class MainActivity extends Activity {
         if (export.localUri().isEmpty()) {
             cloudStatus.setText("Choose a local spreadsheet file to keep a copy of your health history on this phone.");
         } else {
-            cloudStatus.setText(export.localName() + "\n" + (export.enabled() ? "Hourly sync on" : "Hourly sync paused")
+            cloudStatus.setText(export.localName() + "\n" + ExportSettings.mode(this).label(export.enabled())
                     + " \u00b7 " + when + "\n" + export.status());
         }
     }
